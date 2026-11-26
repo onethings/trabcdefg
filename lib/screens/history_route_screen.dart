@@ -14,7 +14,7 @@ import 'package:trabcdefg/src/utils/playback_pacing.dart';
 import 'package:trabcdefg/src/utils/playback_view.dart';
 import 'package:trabcdefg/src/utils/played_prefix.dart';
 import 'package:trabcdefg/src/utils/publish_budget.dart';
-import 'package:trabcdefg/src/utils/repeat_pass.dart';
+import 'package:trabcdefg/features/route_overlap/route_overlap.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:get/get.dart';
@@ -123,8 +123,15 @@ _CleanedTrack _cleanTrackIsolate(_TrackCleanupParams params) {
   return _CleanedTrack(simplified, params.encode ? RoutePositionsHive.toJsonList(simplified) : const []);
 }
 
+class _OverlapParams {
+  final Float64List lngLat;
+  final Float64List? timeMs;
+
+  const _OverlapParams(this.lngLat, this.timeMs);
+}
+
 /// 重複經過的判斷在背景 isolate 跑，密集軌跡才不會卡住載入那一幀。
-Uint8List _classifyRepeatPassesIsolate(Float64List lngLatPairs) => classifyRepeatPasses(lngLatPairs);
+OverlapResult _classifyOverlapIsolate(_OverlapParams params) => RouteOverlap.classify(params.lngLat, timeMs: params.timeMs);
 
 class _GeoJsonParams {
   final List<api.Position> positions;
@@ -249,8 +256,11 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
   // 換軌跡或換 style 時 +1，讓舊軌跡的在飛推送與相機檢查回來時認得自己已經過期
   int _playbackGeneration = 0;
 
-  /// 每個軌跡點是否重複經過。整條軌跡的性質，載入時算一次，播放時只查表。
-  Uint8List? _repeatFlags;
+  /// 每個軌跡點是第幾次經過。整條軌跡的性質，載入時算一次，播放時只查表。
+  Uint8List? _passCount;
+
+  /// 重複段的座標被分類器貼回首刷那條線，紫色才會疊在原路上而不是偏在旁邊。
+  Float64List? _repeatGeometry;
   List<int> _repeatBoundaryIndices = <int>[];
 
   Timer? _zoomSaveTimer;
@@ -721,7 +731,8 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
           _positions = playbackPositions;
           _playedPrefix.clear();
           _playedPushInFlight = false;
-          _repeatFlags = null;
+          _passCount = null;
+          _repeatGeometry = null;
           _repeatBoundaryIndices = <int>[];
           _playbackGeneration++;
           _isLoading = false;
@@ -1649,9 +1660,10 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
       return;
     }
 
-    // 重複判斷整條軌跡只算一次（_repeatFlags），這裡只查表，不重算，
+    // 重複判斷整條軌跡只算一次（_passCount），這裡只查表，不重算，
     // 否則每次推送都要重掃已播放的座標，長軌跡會變成平方級成本。
-    final Uint8List? repeatFlags = _repeatFlags;
+    final Uint8List? passCount = _passCount;
+    final Float64List? repeatGeometry = _repeatGeometry;
     final String firstPassColor = _routeColorMode == RouteColorMode.single ? '#0F53FE' : '#FF3D00';
     const String repeatPassColor = '#9C27B0';
 
@@ -1664,7 +1676,13 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
     List<List<double>> run = <List<double>>[];
     bool runIsRepeat = false;
 
-    bool isRepeatAt(int index) => repeatFlags != null && index >= 0 && index < repeatFlags.length && repeatFlags[index] == 1;
+    bool isRepeatAt(int index) => passCount != null && index >= 0 && index < passCount.length && passCount[index] >= 2;
+
+    double? snapped(int index, int axis) {
+      if (repeatGeometry == null || index * 2 + axis >= repeatGeometry.length) return null;
+      final double value = repeatGeometry[index * 2 + axis];
+      return value.isFinite ? value : null;
+    }
 
     void flushRun() {
       if (run.length < 2) return;
@@ -1711,8 +1729,8 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
     final List<int> orderedIndices = sampleIndices.toList()..sort();
     for (final int i in orderedIndices) {
       final p = _positions[i];
-      final double? lng = p.longitude?.toDouble();
-      final double? lat = p.latitude?.toDouble();
+      final double? lng = snapped(i, 0) ?? p.longitude?.toDouble();
+      final double? lat = snapped(i, 1) ?? p.latitude?.toDouble();
       if (lng == null || lat == null) continue;
       addVertex(lng.toDouble(), lat.toDouble(), isRepeatAt(i));
     }
@@ -1743,23 +1761,27 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
   Future<void> _classifyRepeatPasses(List<api.Position> positions) async {
     if (positions.isEmpty) return;
     final Float64List packed = Float64List(positions.length * 2);
+    final Float64List timeMs = Float64List(positions.length);
     for (var i = 0; i < positions.length; i++) {
       packed[i * 2] = positions[i].longitude?.toDouble() ?? double.nan;
       packed[i * 2 + 1] = positions[i].latitude?.toDouble() ?? double.nan;
+      timeMs[i] = PositionCleaner.recordingTime(positions[i])?.millisecondsSinceEpoch.toDouble() ?? double.nan;
     }
     final int generation = _playbackGeneration;
-    Uint8List flags;
+    final _OverlapParams params = _OverlapParams(packed, timeMs);
+    OverlapResult result;
     try {
-      flags = positions.length > _trackCleanupIsolateThreshold ? await compute(_classifyRepeatPassesIsolate, packed) : classifyRepeatPasses(packed);
+      result = positions.length > _trackCleanupIsolateThreshold ? await compute(_classifyOverlapIsolate, params) : _classifyOverlapIsolate(params);
     } catch (error) {
       developer.log('Failed to classify repeat passes: $error', name: 'HistoryRouteScreen');
       return;
     }
     if (!mounted || generation != _playbackGeneration) return;
-    _repeatFlags = flags;
+    _passCount = result.passCount;
+    _repeatGeometry = result.longitudeLatitude;
     _repeatBoundaryIndices = <int>[];
-    for (var i = 1; i < flags.length; i++) {
-      if (flags[i] != flags[i - 1]) _repeatBoundaryIndices.add(i);
+    for (var i = 1; i < result.length; i++) {
+      if (result.isRepeat(i) != result.isRepeat(i - 1)) _repeatBoundaryIndices.add(i);
     }
     // 旗標晚到時補畫一次，否則暫停中的畫面會停在算完之前那條全藍的線
     if (_mapController != null) _updatePlaybackUI();

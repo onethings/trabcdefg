@@ -3,23 +3,22 @@
 // synthetic tracks in the tests. Each KML file becomes one polyline: blue where
 // the path is new, purple where the classifier says the vehicle passed before.
 //
-//   dart scripts/repeat_pass_eval.dart [kml-dir] [--verify]
-//     [--toleranceMeters=N] [--minGapMeters=N]
+//   dart scripts/repeat_pass_eval.dart [kml-dir] [--radius=N] [--minGapMeters=N]
 //
-// --verify runs a brute-force reference classifier, restating the same rules
-// without the metre grid or the piece split, and reports any point where the
-// shipped classifier disagrees, plus how many near-exact repeats the
-// neighbour-agreement rule suppressed. --toleranceMeters and --minGapMeters
-// override the classifier defaults so a threshold change can be measured on
-// the same recordings before it is made. The run also prints one SVG per input
-// under build/repeat_eval/.
+// --radius and --minGapMeters override the classifier defaults so a threshold
+// change can be measured on the same recordings before it is made. The run also
+// prints one SVG per input under build/repeat_eval/.
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
-import 'package:trabcdefg/src/utils/repeat_pass.dart';
+import 'package:trabcdefg/features/route_overlap/route_overlap.dart';
 
 const double _mPerDegLat = 110574.0;
+
+/// The values [RouteOverlap] draws with, so an override is only a departure
+/// from what ships.
+const OverlapConfig _defaults = OverlapConfig();
 
 double _option(List<String> args, String name, double fallback) {
   for (final String arg in args) {
@@ -33,9 +32,8 @@ double _option(List<String> args, String name, double fallback) {
 
 void main(List<String> args) {
   final List<String> dirs = args.where((String a) => !a.startsWith('--')).toList();
-  final bool verify = args.contains('--verify');
-  final double toleranceMeters = _option(args, 'toleranceMeters', defaultRepeatToleranceMeters);
-  final double minGapMeters = _option(args, 'minGapMeters', defaultMinGapMeters);
+  final double radiusMeters = _option(args, 'radius', _defaults.matchRadiusMeters);
+  final double minGapMeters = _option(args, 'minGapMeters', _defaults.minGapMeters);
   final Directory dir = Directory(dirs.isEmpty ? 'positions-kml' : dirs.first);
   if (!dir.existsSync()) {
     stderr.writeln('no such directory: ${dir.path}');
@@ -65,18 +63,24 @@ void main(List<String> args) {
       packed[i * 2 + 1] = track[i][1];
     }
     final Stopwatch watch = Stopwatch()..start();
-    final Uint8List flags = classifyRepeatPasses(packed, toleranceMeters: toleranceMeters, minGapMeters: minGapMeters);
+    final OverlapResult result = RouteOverlap.classify(packed, config: OverlapConfig(matchRadiusMeters: radiusMeters, minGapMeters: minGapMeters));
     watch.stop();
 
-    final int flagged = flags.where((int f) => f == 1).length;
+    final Uint8List flags = Uint8List(track.length);
+    var flagged = 0;
+    for (var i = 0; i < track.length; i++) {
+      if (result.passCount[i] < 2) continue;
+      flags[i] = 1;
+      flagged++;
+    }
     totalPoints += track.length;
     totalFlagged += flagged;
 
     // Evidence beyond the flag bit: how close each flagged point really sits to
     // the earlier geometry, and how much travel separated them. A parallel
     // street that the classifier mistakes for a repeat shows up as a matched
-    // distance near the tolerance, not near zero.
-    final _MatchAnalysis match = _analyzeMatches(track, flags, toleranceMeters: toleranceMeters, minGapMeters: minGapMeters);
+    // distance near the radius, not near zero.
+    final _MatchAnalysis match = _analyzeMatches(track, flags, minGapMeters: minGapMeters);
     final String histogram = match.distanceHistogram();
     final (int jumps, double jumpKm) = _jumpStats(track);
 
@@ -112,19 +116,6 @@ void main(List<String> args) {
     stdout.writeln('    jumps (chords excluded as gaps): $jumps, ${jumpKm.toStringAsFixed(1)} km');
     stdout.writeln('    distance histogram of flagged points (m): $histogram');
     stdout.writeln('    top runs (metres@index/mean offset/span+rho): $top');
-
-    if (verify) {
-      final Uint8List reference = _referenceFlags(packed, toleranceMeters: toleranceMeters, minGapMeters: minGapMeters);
-      var mismatches = 0;
-      for (var i = 0; i < flags.length; i++) {
-        if (flags[i] != reference[i]) mismatches++;
-      }
-      final int candidates = match.candidateCount(toleranceMeters);
-      final int suppressedExact = match.suppressedExactCount();
-      stdout.writeln('    verify: fast-vs-reference mismatches=$mismatches; '
-          'candidates(no neighbour rule)=$candidates flagged=${match.flaggedCount} '
-          'suppressed-near-exact(<=3m)=$suppressedExact');
-    }
 
     final String svgName = '${name.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_')}.svg';
     File('${outDir.path}/$svgName').writeAsStringSync(_svg(name, track, flags));
@@ -221,14 +212,6 @@ class _MatchAnalysis {
   final Int32List matchedStart;
   final Uint8List flags;
 
-  int get flaggedCount {
-    var count = 0;
-    for (final int f in flags) {
-      if (f == 1) count++;
-    }
-    return count;
-  }
-
   String distanceHistogram() {
     final List<int> bins = List<int>.filled(8, 0);
     for (var i = 0; i < distances.length; i++) {
@@ -252,26 +235,6 @@ class _MatchAnalysis {
       parts.add('$label:$count');
     }
     return parts.join(' ');
-  }
-
-  /// Points whose nearest earlier segment is inside [tolerance], before the
-  /// neighbour-agreement rule decides which of them survive.
-  int candidateCount(double tolerance) {
-    var count = 0;
-    for (final double d in distances) {
-      if (d >= 0 && d <= tolerance) count++;
-    }
-    return count;
-  }
-
-  /// Candidates the neighbour rule removed even though they sit within 3 m of an
-  /// earlier segment, i.e. genuine retraces lost to sparse or wobbly samples.
-  int suppressedExactCount() {
-    var count = 0;
-    for (var i = 0; i < distances.length; i++) {
-      if (flags[i] == 0 && distances[i] >= 0 && distances[i] <= 3) count++;
-    }
-    return count;
   }
 
   double meanDistance(int from, int to) {
@@ -321,7 +284,7 @@ class _MatchAnalysis {
   }
 }
 
-_MatchAnalysis _analyzeMatches(List<List<double>> track, Uint8List flags, {double toleranceMeters = defaultRepeatToleranceMeters, double minGapMeters = defaultMinGapMeters}) {
+_MatchAnalysis _analyzeMatches(List<List<double>> track, Uint8List flags, {required double minGapMeters}) {
   final int count = track.length;
   final double minGap = minGapMeters;
   final Float64List travelled = Float64List(count);
@@ -345,7 +308,7 @@ _MatchAnalysis _analyzeMatches(List<List<double>> track, Uint8List flags, {doubl
     var shortest = double.infinity;
     for (final int k in <int>[start - 1, start + 1]) {
       final double c = chord(k);
-      if (!c.isFinite || c < _refMinSpacingEvidenceMeters) continue;
+      if (!c.isFinite || c < _minSpacingEvidenceMeters) continue;
       if (c < shortest) shortest = c;
     }
     return shortest.isFinite ? shortest : 0;
@@ -394,100 +357,8 @@ _MatchAnalysis _analyzeMatches(List<List<double>> track, Uint8List flags, {doubl
   return _MatchAnalysis(distances, gaps, matchedStart, flags);
 }
 
-/// The same contract computed the slow, obvious way: every eligible earlier
-/// segment is tested, nothing is bucketed or split. The rules are restated here
-/// on purpose, so a change to them has to be made in both places.
-const double _refMinSpacingEvidenceMeters = 1;
-
-Uint8List _referenceFlags(Float64List lngLatPairs, {double toleranceMeters = defaultRepeatToleranceMeters, double minGapMeters = defaultMinGapMeters}) {
-  final int count = lngLatPairs.length ~/ 2;
-  final Uint8List candidates = Uint8List(count);
-  if (count < 2) return candidates;
-
-  final Float64List travelled = Float64List(count);
-  for (var i = 1; i < count; i++) {
-    final double lng1 = lngLatPairs[(i - 1) * 2];
-    final double lat1 = lngLatPairs[(i - 1) * 2 + 1];
-    final double lng2 = lngLatPairs[i * 2];
-    final double lat2 = lngLatPairs[i * 2 + 1];
-    travelled[i] = travelled[i - 1] + (lng1.isFinite && lat1.isFinite && lng2.isFinite && lat2.isFinite ? _metresBetween(<double>[lng1, lat1], <double>[lng2, lat2]) : 0);
-  }
-
-  double latitudeSum = 0;
-  var latitudeCount = 0;
-  for (var i = 0; i < count; i++) {
-    final double lat = lngLatPairs[i * 2 + 1];
-    if (!lat.isFinite) continue;
-    latitudeSum += lat;
-    latitudeCount++;
-  }
-  final double centreLatitude = latitudeCount == 0 ? 0 : latitudeSum / latitudeCount;
-  final double mx = _metresPerDegreeLng(centreLatitude);
-
-  double chord(int start) {
-    if (start < 0 || start + 1 >= count) return 0;
-    final double lng1 = lngLatPairs[start * 2];
-    final double lat1 = lngLatPairs[start * 2 + 1];
-    final double lng2 = lngLatPairs[(start + 1) * 2];
-    final double lat2 = lngLatPairs[(start + 1) * 2 + 1];
-    if (!lng1.isFinite || !lat1.isFinite || !lng2.isFinite || !lat2.isFinite) return double.infinity;
-    return _metresBetween(<double>[lng1, lat1], <double>[lng2, lat2]);
-  }
-
-  double shortestPlausibleNeighbour(int start) {
-    var shortest = double.infinity;
-    for (final int k in <int>[start - 1, start + 1]) {
-      final double c = chord(k);
-      if (!c.isFinite || c < _refMinSpacingEvidenceMeters) continue;
-      if (c < shortest) shortest = c;
-    }
-    return shortest.isFinite ? shortest : 0;
-  }
-
-  for (var i = 0; i < count; i++) {
-    final double lng = lngLatPairs[i * 2];
-    final double lat = lngLatPairs[i * 2 + 1];
-    if (!lng.isFinite || !lat.isFinite) continue;
-    for (var start = 0; start + 1 < count; start++) {
-      if (travelled[start + 1] > travelled[i] - minGapMeters) break;
-      final double lng1 = lngLatPairs[start * 2];
-      final double lat1 = lngLatPairs[start * 2 + 1];
-      final double lng2 = lngLatPairs[(start + 1) * 2];
-      final double lat2 = lngLatPairs[(start + 1) * 2 + 1];
-      if (!lng1.isFinite || !lat1.isFinite || !lng2.isFinite || !lat2.isFinite) continue;
-      final double lengthMeters = _metresBetween(<double>[lng1, lat1], <double>[lng2, lat2]);
-      if (lengthMeters > 10000) continue;
-      final double plausibleNeighbour = shortestPlausibleNeighbour(start);
-      if (plausibleNeighbour > 0 && lengthMeters > 10 * plausibleNeighbour) continue;
-      final double px = (lng - lng1) * mx;
-      final double py = (lat - lat1) * _mPerDegLat;
-      final double ex = (lng2 - lng1) * mx;
-      final double ey = (lat2 - lat1) * _mPerDegLat;
-      final double l2 = ex * ex + ey * ey;
-      final double distance;
-      if (l2 == 0) {
-        distance = math.sqrt(px * px + py * py);
-      } else {
-        final double t = ((px * ex + py * ey) / l2).clamp(0.0, 1.0).toDouble();
-        final double dx = px - t * ex;
-        final double dy = py - t * ey;
-        distance = math.sqrt(dx * dx + dy * dy);
-      }
-      if (distance <= toleranceMeters) {
-        candidates[i] = 1;
-        break;
-      }
-    }
-  }
-
-  final Uint8List flags = Uint8List(count);
-  for (var i = 0; i < count; i++) {
-    if (candidates[i] == 0) continue;
-    final bool neighbour = (i > 0 && candidates[i - 1] == 1) || (i + 1 < count && candidates[i + 1] == 1);
-    if (neighbour) flags[i] = 1;
-  }
-  return flags;
-}
+/// Chords shorter than this are standing noise, not spacing evidence.
+const double _minSpacingEvidenceMeters = 1;
 
 String _svg(String title, List<List<double>> track, Uint8List flags) {
   const double width = 2000;

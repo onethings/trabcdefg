@@ -19,7 +19,7 @@ import 'package:flutter/material.dart';
 import 'package:maplibre_gl/maplibre_gl.dart';
 import 'package:trabcdefg/src/utils/playback_pacing.dart';
 import 'package:trabcdefg/src/utils/publish_budget.dart';
-import 'package:trabcdefg/src/utils/repeat_pass.dart';
+import 'package:trabcdefg/features/route_overlap/route_overlap.dart';
 
 void main() => runApp(const _ProbeApp());
 
@@ -58,7 +58,7 @@ class _ProbeScreenState extends State<_ProbeScreen> {
   String _status = "waiting for style";
 
   static final List<List<double>> _track = _buildTrack();
-  static final Uint8List _repeatFlags = classifyRepeatPasses(_packed(_track));
+  static final OverlapResult _overlap = RouteOverlap.classify(_packed(_track));
 
   static Float64List _packed(List<List<double>> lngLat) {
     final Float64List packed = Float64List(lngLat.length * 2);
@@ -101,7 +101,7 @@ class _ProbeScreenState extends State<_ProbeScreen> {
     if (controller == null) return;
     setState(() => _status = "style loaded, drawing");
 
-    _repeatPoints = _repeatFlags.where((f) => f == 1).length;
+    _repeatPoints = _overlap.passCount.where((p) => p >= 2).length;
 
     final Map<String, dynamic> routeGeoJson = {
       "type": "FeatureCollection",
@@ -184,7 +184,8 @@ class _ProbeScreenState extends State<_ProbeScreen> {
     }
 
     for (var i = 0; i <= safeIdx; i += step) {
-      addVertex(_track[i], _repeatFlags[i] == 1);
+      // 座標取自分類器：重複段被貼回首刷那條線，紫色才疊在原路上。
+      addVertex(<double>[_overlap.longitudeLatitude[i * 2], _overlap.longitudeLatitude[i * 2 + 1]], _overlap.passCount[i] >= 2);
     }
     flushRun();
 
