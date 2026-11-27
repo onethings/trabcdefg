@@ -776,6 +776,35 @@ class _MapScreenState extends State<MapScreen> {
     final List<int> pendingLabelDeviceIds = <int>[];
     final List<Map<String, dynamic>> pendingLabelData = <Map<String, dynamic>>[];
 
+    // 第一階段：蒐集所有尚未載入的圖示與車牌貼圖，使用 Future.wait 平行預載
+    final Map<String, Future<void>> preloadTasks = <String, Future<void>>{};
+    for (final device in provider.devices) {
+      final int? deviceId = device.id;
+      if (deviceId == null) continue;
+      final pos = provider.getPosition(deviceId);
+      if (pos == null || !_hasValidCoordinates(pos)) continue;
+
+      final String category = device.category ?? 'default';
+      final String status = device.status ?? 'unknown';
+      final String baseIconKey = 'marker_${category.toLowerCase()}_${status.toLowerCase()}';
+      final String plate = device.name ?? '';
+      final bool isSelected = deviceId == _currentDevice?.id;
+      final String customLabelId = isSelected ? "label_selected_$plate" : "label_$plate";
+      final previousState = _markerRenderStates[deviceId];
+
+      if (_deviceSymbols[deviceId] == null || previousState?.iconImage != baseIconKey) {
+        preloadTasks.putIfAbsent(baseIconKey, () => _iconService.ensureIconLoaded(controller, baseIconKey));
+      }
+      if (_labelSymbols[deviceId] == null || previousState?.labelImage != customLabelId) {
+        preloadTasks.putIfAbsent(customLabelId, () => _iconService.ensureLabelIconLoaded(controller, plate, customLabelId, isSelected: isSelected));
+      }
+    }
+    if (preloadTasks.isNotEmpty) {
+      await Future.wait(preloadTasks.values);
+    }
+    if (!mounted || !identical(_mapController, controller) || !_isStyleLoaded) return;
+
+    // 第二階段：批次建立或更新地圖 Symbol
     for (final device in provider.devices) {
       final int? deviceId = device.id;
       if (deviceId == null) continue;
@@ -797,14 +826,6 @@ class _MapScreenState extends State<MapScreen> {
       final previousState = _markerRenderStates[deviceId];
       final bool iconChanged =
           previousState == null || previousState.iconImage != baseIconKey || previousState.course != course || previousState.iconSize != iconSize || previousState.latitude != latLng.latitude || previousState.longitude != latLng.longitude;
-
-      if (_deviceSymbols[deviceId] == null || previousState?.iconImage != baseIconKey) {
-        await _iconService.ensureIconLoaded(controller, baseIconKey);
-      }
-      if (_labelSymbols[deviceId] == null || previousState?.labelImage != customLabelId) {
-        await _iconService.ensureLabelIconLoaded(controller, plate, customLabelId, isSelected: isSelected);
-      }
-      if (!mounted || !identical(_mapController, controller) || !_isStyleLoaded) return;
 
       // 車牌沿用原本的 15px 偏移，但 zIndex 高於車輛圖示，所以不再被圖示蓋住。
       final bool labelChanged = previousState == null || previousState.labelImage != customLabelId || previousState.latitude != latLng.latitude || previousState.longitude != latLng.longitude;
@@ -1398,7 +1419,7 @@ class _MapScreenState extends State<MapScreen> {
   @override
   Widget build(BuildContext context) {
     final MapStyleProvider mapStyleProvider = context.watch<MapStyleProvider>();
-    final TraccarProvider traccarProvider = context.read<TraccarProvider>();
+    final TraccarProvider traccarProvider = context.watch<TraccarProvider>();
     final bool simpleMode = isSimpleMode(context);
 
     if (traccarProvider.isLoading && traccarProvider.devices.isEmpty) {

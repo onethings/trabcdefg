@@ -1,4 +1,6 @@
 // lib/screens/splash_screen.dart
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
@@ -22,46 +24,10 @@ class _SplashScreenState extends State<SplashScreen> {
     _checkLoginStatus();
   }
 
-  // Future<void> _checkLoginStatus() async {
-  //   await AuthSessionStore.instance.load();
-  //   final jSessionId = AuthSessionStore.instance.sessionId;
-
-  //   if (!mounted) return;
-
-  //   if (jSessionId == null || jSessionId.isEmpty) {
-  //     Navigator.of(context).pushReplacementNamed('/login');
-  //     return;
-  //   }
-
-  //   final traccarProvider = context.read<TraccarProvider>();
-  //   if (traccarProvider.sessionId != jSessionId) {
-  //     traccarProvider.setSessionId(jSessionId);
-  //   }
-
-  //   try {
-  //     await traccarProvider.fetchInitialData().timeout(const Duration(seconds: 10));
-
-  //     if (!mounted) return;
-  //     Navigator.of(context).pushReplacementNamed('/main');
-  //   } catch (e) {
-  //     debugPrint('Splash session check failed: $e');
-  //     if (!mounted) return;
-
-  //     if (AuthSessionStore.instance.sessionId == null) {
-  //       FeedbackService.error('sessionExpired'.tr, context: context);
-  //       Navigator.of(context).pushReplacementNamed('/login');
-  //       return;
-  //     }
-
-  //     setState(() {
-  //       _errorMessage = 'sessionConnectFailed';
-  //     });
-  //   }
-  // }
-
-  // lib/screens/splash_screen.dart 片段修改
   Future<void> _checkLoginStatus() async {
-    await AuthSessionStore.instance.load();
+    if (AuthSessionStore.instance.sessionId == null) {
+      await AuthSessionStore.instance.load();
+    }
     final jSessionId = AuthSessionStore.instance.sessionId;
 
     if (!mounted) return;
@@ -76,27 +42,20 @@ class _SplashScreenState extends State<SplashScreen> {
       traccarProvider.setSessionId(jSessionId);
     }
 
+    // 已有有效 session，直接進入主畫面，資料同步改由 MainScreen 背景執行
+    Navigator.of(context).pushReplacementNamed('/main');
+    unawaited(_syncInitialDataInBackground(traccarProvider));
+  }
+
+  Future<void> _syncInitialDataInBackground(TraccarProvider traccarProvider) async {
     try {
       await traccarProvider.fetchInitialData().timeout(const Duration(seconds: 10));
-
-      if (!mounted) return;
-
-      // 回到哪一頁由各頁自己的記憶決定：MainScreen 認 `last_main_tab_index`，
-      // 地圖頁認 MapViewMemory。splash 不猜。
-      Navigator.of(context).pushReplacementNamed('/main');
     } catch (e) {
-      debugPrint('Splash session check failed: $e');
-      if (!mounted) return;
-
+      debugPrint('Background session sync failed: $e');
       if (AuthSessionStore.instance.sessionId == null) {
-        FeedbackService.error('sessionExpired'.tr, context: context);
-        Navigator.of(context).pushReplacementNamed('/login');
-        return;
+        FeedbackService.error('sessionExpired'.tr);
+        Get.offAllNamed('/login');
       }
-
-      setState(() {
-        _errorMessage = 'sessionConnectFailed';
-      });
     }
   }
 
