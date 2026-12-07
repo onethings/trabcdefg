@@ -5,6 +5,8 @@ import 'dart:convert';
 import 'dart:developer' as developer;
 import 'dart:math';
 
+import 'package:flutter/foundation.dart' show debugPrint, kDebugMode, kProfileMode;
+import 'package:trabcdefg/src/utils/ws_packet_meter.dart';
 import 'package:web_socket_channel/io.dart';
 
 class WebSocketService {
@@ -21,6 +23,13 @@ class WebSocketService {
   /// Optional callback that returns the latest active session ID.
   /// If set, reconnect will use this instead of the potentially stale [_lastSessionId].
   String? Function()? sessionIdProvider;
+
+  /// Decode cost by window. Debug and profile builds print one summary every
+  /// [_meterInterval]; a release build never starts the timer.
+  static const Duration _meterInterval = Duration(seconds: 15);
+  final WsPacketMeter _packetMeter = WsPacketMeter(startMs: DateTime.now().millisecondsSinceEpoch);
+  final Stopwatch _decodeStopwatch = Stopwatch();
+  Timer? _meterTimer;
 
   Stream<Map<String, dynamic>> get stream => _controller.stream;
 
@@ -49,11 +58,17 @@ class WebSocketService {
       );
       _channel = channel;
 
+      _startMeteringIfNeeded();
+
       _channelSubscription = channel.stream.listen(
         (message) {
           _reconnectAttempts = 0;
+          final String text = message as String;
+          _decodeStopwatch
+            ..reset()
+            ..start();
           try {
-            final decoded = json.decode(message as String);
+            final Object? decoded = json.decode(text);
             if (decoded is! Map) {
               developer.log(
                 'Ignoring non-object WebSocket message',
@@ -61,8 +76,13 @@ class WebSocketService {
               );
               return;
             }
+            // json.decode already hands back a Map<String, dynamic> for JSON
+            // objects; the copy is only for shapes that arrive otherwise.
+            final Map<String, dynamic> packet = decoded is Map<String, dynamic> ? decoded : Map<String, dynamic>.from(decoded);
+            _decodeStopwatch.stop();
+            _packetMeter.record(charLength: text.length, decodeMicros: _decodeStopwatch.elapsedMicroseconds);
             if (!_controller.isClosed) {
-              _controller.add(Map<String, dynamic>.from(decoded));
+              _controller.add(packet);
             }
           } catch (error, stackTrace) {
             developer.log(
@@ -90,6 +110,16 @@ class WebSocketService {
     }
   }
 
+  void _startMeteringIfNeeded() {
+    if (_meterTimer != null || !(kDebugMode || kProfileMode)) return;
+    _meterTimer = Timer.periodic(_meterInterval, (_) => _logPackets());
+  }
+
+  void _logPackets() {
+    final String? summary = _packetMeter.takeSummary(nowMs: DateTime.now().millisecondsSinceEpoch);
+    if (summary != null) debugPrint('WsMeter $summary');
+  }
+
   void _scheduleReconnect() {
     if (!_isConnectAttempted || _reconnectTimer?.isActive == true) return;
 
@@ -115,6 +145,8 @@ class WebSocketService {
     _isConnectAttempted = false;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
+    _meterTimer?.cancel();
+    _meterTimer = null;
     final subscription = _channelSubscription;
     _channelSubscription = null;
     if (subscription != null) {

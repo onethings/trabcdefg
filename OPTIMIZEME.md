@@ -397,6 +397,7 @@ scripts/measure_memory.sh after 5 com.example.trabcdefg 600
 
 - `flutter run --profile` 時，`lib/src/utils/frame_stats.dart` 每 15 秒在 console 印一行 `FrameStats frames=... janky=... build p50/p95/p99=... raster p50/p95/p99=... budget=...`。它用 `SchedulerBinding.addTimingsCallback` 收 `FrameTiming`，jank 的定義是 build 加 raster 超過當前螢幕刷新率給的預算（120 Hz 是 8.3 ms）。debug 建置只收集不打印，release 建置完全不安裝。聚合邏輯是純函式，有 `test/frame_stats_test.dart` 五個案例。
 - `scripts/measure_frames.sh before 30 com.example.trabcdefg` 用 Android 自己的 `dumpsys gfxinfo` 取整個 app surface 的 janky 百分比與 p50/p90/p95/p99。它涵蓋 MapLibre 平台視圖；Flutter 的 `FrameTiming` 看不到原生地圖那一層。raw dump 落在 `build/frames/`。
+- profile console 另外會出現兩種判斷用的行：`GlassQuality standard -> minimal`（玻璃調適真的降級了）和 `WsMeter packets/s=... chars/s=... avgDecode=...us maxDecode=...us`（WebSocket 解碼負擔，決定是否需要搬到 isolate）。這兩行都只在 debug/profile 出現。
 
 判讀規則。
 
@@ -404,6 +405,7 @@ scripts/measure_memory.sh after 5 com.example.trabcdefg 600
 - 看 janky 百分比與 p95，不看平均幀時間。平均值會被少數長幀拉平。
 - `gfxinfo` reset 之後必須讓畫面真的在動，否則分母太小、百分比失真。
 - 前後兩次都要在同一個電量區間。低電量下 CPU 降頻，jank 會整體上升。
+- `WsMeter` 的 `avgDecode` 乘上 `packets/s` 才是每秒花在解碼的 UI 時間。低於單幀預算的 10% 就別搬 isolate；搬了反而多一次跨 isolate 的複製。
 
 ### 一句提醒
 
@@ -430,8 +432,11 @@ scripts/measure_memory.sh after 5 com.example.trabcdefg 600
 - `lib/main.dart`，P1-7 的 `debugPrint` 全域守衛（但**不要**動國際化初始化）
 - `lib/src/utils/frame_stats.dart`，幀時間蒐集與聚合（新增，§8 在用）
 - `lib/src/utils/app_clock.dart`，共享 1 秒與 1 分鐘時鐘（新增）
+- `lib/src/utils/ws_packet_meter.dart`，WebSocket 解碼負擔計數（新增）
+- `lib/services/websocket_service.dart`，解碼量測與免複製的封包轉型
+- `lib/screens/splash_screen.dart`，build 階段導航修正（post-frame）
 - `test/tile_cache_service_test.dart`，P0-1 的淘汰行為測試（新增）
-- `test/frame_stats_test.dart`、`test/app_clock_test.dart`，量測與時鐘的單元測試（新增）
+- `test/frame_stats_test.dart`、`test/app_clock_test.dart`、`test/ws_packet_meter_test.dart`，量測與時鐘的單元測試（新增）
 - `scripts/measure_memory.sh`，PSS 取樣與斜率摘要（新增，§8 在用）
 - `scripts/measure_frames.sh`，jank 比例取樣（新增，§8 在用）
 
@@ -508,6 +513,24 @@ scripts/measure_memory.sh after 5 com.example.trabcdefg 600
 **驗證結果。** `flutter test` 124 passed（改動前 116 passed、1 failed，失敗就是上面那個 l10n key）；`dart analyze lib test` 0 error、0 warning，info 與改動前同類（既有 deprecation 與 `use_build_context_synchronously`）。新增測試 7 個（frame_stats 5、app_clock 2）。`flutter build apk --debug` 通過。
 
 **這一段的證據等級。** 重建拓撲的改動只到「分析器乾淨、既有測試全綠、APK 能建」；畫面沒有在裝置上看過，jank 數字也還沒量。下一步是在同一支手機上跑 §8 的 `measure_frames.sh` 與 profile console，比對改前改後。
+
+### 第三批第三段（已完成，本輪）
+
+| 項目 | 做了什麼 | 檔案 |
+| --- | --- | --- |
+| 玻璃品質 | 開啟 `liquid_glass_widgets` 內建的 `adaptiveQuality`。這個 scope 用 `SchedulerBinding` 的 raster timings 做三階段調適（靜態探測、約 3 秒暖機 P75、執行期 P95 滯後），量到掉幀才降一級。app 原本沒開，所有玻璃表面因此永遠停在 `standard`。上限設 `standard`（app 沒有 premium 表面），下限 `minimal`，`targetFrameMs` 取螢幕刷新率算出的 8 到 16 ms。品質變化會在 debug/profile 印 `GlassQuality standard -> minimal` | `lib/main.dart` |
+| 骨架上限 | `SkeletonBox` 每個動畫盒子包 `RepaintBoundary`，掉幀的骨架不會推著整張卡一起重繪 | `lib/widgets/skeleton.dart` |
+| 內容玄關 | 裝置清單的骨架與內容之間加 200 ms 淡入淡出；報表摘要頁同樣，展開後不再硬切 | `lib/screens/device_list_screen.dart`、`lib/screens/reports/summary_report_screen.dart` |
+| P1-10（部分） | DataTable 外層加 `RepaintBoundary`，表格層不再跟 scaffold 共用重繪。**沒有**改成自繪虛擬化清單：沒有裝置截圖可比對、而它是開頁一次性佈局，不是滾動熱點；留到 §8 量到該頁的 jank 再決定 | `lib/screens/reports/summary_report_screen.dart` |
+| 解碼量測 | `WebSocketService` 每 15 秒在 debug/profile 印 `WsMeter packets/s=... chars/s=... avgDecode=...us maxDecode=...us`，用來決定要不要把 `json.decode` 搬到 isolate。同時把 `Map<String, dynamic>.from(decoded)` 改成只在型別真的不是 `Map<String, dynamic>` 時才複製，省掉每個封包一次全量複製 | `lib/services/websocket_service.dart`、`lib/src/utils/ws_packet_meter.dart` |
+| 既有 bug | 在模擬器上跑 debug APK 時抓到 `setState() or markNeedsBuild() called during build` 與 Navigator debug lock 斷言，堆疊指向 `SplashScreen.initState` 同步呼叫 `pushReplacementNamed`。改成 `addPostFrameCallback` 後，同一個 APK 冷啟動 55 秒內零 `E/flutter`、零 FATAL | `lib/screens/splash_screen.dart` |
+
+**驗證結果。** `flutter test` 128 passed（新增 ws_packet_meter 3 個案例、frame_stats 多一個 `displayFrameBudgetMs` 案例，共 8 個新測試在前一段之外）；`dart analyze lib test` 0 error、0 warning，53 個 info 全是既有類別。`flutter build apk --debug` 通過。
+
+**執行期驗證。** 在 `flutter_emulator`（Android 36、Impeller OpenGLES、swiftshader）上以 `adb install` 裝 debug APK，冷啟動到 resumed activity。重裝前抓到 splash 那個 build-phase 導航例外；修掉後重裝，55 秒內 `E/flutter`、`FATAL`、`Unhandled Exception` 全部為零。模擬器的軟體渲染每幀約 1 到 5 秒，玻璃調適的暖機 180 幀跑不完，所以玻璃降級要在真機驗。
+
+**這一段的證據等級。** 玻璃調適是「把量測交給套件、把預算設對」，不是我自己猜一個降級時機；它在裝置上會不會真的降級，要等 profile 跑一次看 `GlassQuality` 那一行。解碼的 isolate 決策同樣等 `WsMeter` 的數字。DataTable 的虛擬化被推遲，理由寫在上面那一列。
+
 
 ### 量測結果（舊版對新版，未達結論）
 

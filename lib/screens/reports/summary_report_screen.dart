@@ -575,21 +575,31 @@ class _SummaryReportScreenState extends State<SummaryReportScreen> {
           ],
         ),
       ),
-      body: _isLoading
-          ? const ReportSkeleton()
-          : _matrixData.isEmpty
-          ? Center(child: Text('sharedNoData'.tr))
-          : SingleChildScrollView(
-              scrollDirection: Axis.vertical,
-              padding: const EdgeInsets.all(8.0),
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Container(
-                  decoration: BoxDecoration(
-                    border: Border.all(color: borderColor, width: 1.0),
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: DataTable(
+      // The table lays out every row eagerly. Isolating it in one repaint
+      // boundary keeps its (larger) layer from sharing a repaint with the
+      // scaffold while it scrolls; the fade keeps the skeleton from cutting.
+      body: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 200),
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeIn,
+        child: KeyedSubtree(
+          key: ValueKey<bool>(_isLoading),
+          child: _isLoading
+              ? const ReportSkeleton()
+              : _matrixData.isEmpty
+              ? Center(child: Text('sharedNoData'.tr))
+              : SingleChildScrollView(
+                  scrollDirection: Axis.vertical,
+                  padding: const EdgeInsets.all(8.0),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: RepaintBoundary(
+                      child: Container(
+                        decoration: BoxDecoration(
+                          border: Border.all(color: borderColor, width: 1.0),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: DataTable(
                     horizontalMargin: 6,
                     columnSpacing: 8,
                     dataRowMinHeight: 44,
@@ -849,6 +859,9 @@ class _SummaryReportScreenState extends State<SummaryReportScreen> {
                 ),
               ),
             ),
+          ),
+        ),
+      ),
     );
   }
 }

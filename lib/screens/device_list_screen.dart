@@ -187,7 +187,20 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
   Widget _buildList(bool simpleMode) {
     return Selector<TraccarProvider, _ListSignature>(
       selector: (_, provider) => _ListSignature.of(provider),
-      builder: (context, signature, _) => _buildBody(simpleMode),
+      builder: (context, signature, _) {
+        final TraccarProvider provider = context.read<TraccarProvider>();
+        final bool showSkeleton = provider.isLoading && provider.devices.isEmpty;
+        // The key is what makes the switch a fade instead of a cut.
+        return AnimatedSwitcher(
+          duration: const Duration(milliseconds: 200),
+          switchInCurve: Curves.easeOutCubic,
+          switchOutCurve: Curves.easeIn,
+          child: KeyedSubtree(
+            key: ValueKey<bool>(showSkeleton),
+            child: _buildBody(simpleMode),
+          ),
+        );
+      },
     );
   }
 

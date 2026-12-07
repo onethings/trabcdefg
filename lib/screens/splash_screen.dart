@@ -21,7 +21,12 @@ class _SplashScreenState extends State<SplashScreen> {
   @override
   void initState() {
     super.initState();
-    _checkLoginStatus();
+    // Navigating from initState runs setState on the route while it is still
+    // building, which throws "setState() or markNeedsBuild() called during
+    // build" and can trip the Navigator's debug lock. Wait for the first frame.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_checkLoginStatus());
+    });
   }
 
   Future<void> _checkLoginStatus() async {

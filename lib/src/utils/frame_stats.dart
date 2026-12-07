@@ -181,3 +181,13 @@ class FrameStats {
     }
   }
 }
+
+/// The frame interval of the current display, as the integer budget in
+/// milliseconds that glass quality adaptation and frame stats compare against.
+///
+/// Clamped to 8..16 ms: below 8 ms is 120 Hz and there is no point asking for
+/// a slower target; above 16 ms is a 60 Hz panel.
+int displayFrameBudgetMs() {
+  final int rounded = FrameStats.instance.currentBudgetMs.round();
+  return rounded < 8 ? 8 : (rounded > 16 ? 16 : rounded);
+}

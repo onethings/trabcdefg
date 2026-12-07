@@ -57,4 +57,10 @@ void main() {
       expect(summary.describe(), contains('budget=8.3ms'));
     });
   });
+
+  testWidgets('the display budget is a sane integer frame interval', (WidgetTester tester) async {
+    final int budget = displayFrameBudgetMs();
+    expect(budget, greaterThanOrEqualTo(8));
+    expect(budget, lessThanOrEqualTo(16));
+  });
 }

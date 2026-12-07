@@ -33,10 +33,12 @@ class _SkeletonBoxState extends State<SkeletonBox> with SingleTickerProviderStat
     super.dispose();
   }
 
-  Widget _box(double opacity) => Container(
-    width: widget.width ?? double.infinity,
-    height: widget.height,
-    decoration: BoxDecoration(color: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: opacity), borderRadius: BorderRadius.circular(widget.radius)),
+  Widget _box(double opacity) => RepaintBoundary(
+    child: Container(
+      width: widget.width ?? double.infinity,
+      height: widget.height,
+      decoration: BoxDecoration(color: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: opacity), borderRadius: BorderRadius.circular(widget.radius)),
+    ),
   );
 
   @override

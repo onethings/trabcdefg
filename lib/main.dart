@@ -42,7 +42,6 @@ import 'package:trabcdefg/services/map_navigation.dart';
 import 'package:trabcdefg/services/websocket_service.dart';
 import 'package:trabcdefg/src/generated_api/api.dart' as api;
 import 'package:trabcdefg/src/utils/frame_stats.dart';
-
 final Set<String> _registeredTimeagoLocales = <String>{};
 bool _timeagoAllRegistered = false;
 
@@ -219,6 +218,19 @@ void main() async {
     LiquidGlassWidgets.wrap(
       child: TraccarApp(initialUrl: savedUrl, initialLanguageCode: savedLanguageCode, initialTabIndex: savedTabIndex, hasSession: hasSession),
       brightnessResolver: Theme.maybeBrightnessOf,
+      // The glass package measures real raster timings and drops a quality
+      // tier only when the device misses the frame budget. The app never asks
+      // for premium surfaces, so standard is the ceiling; the adapter still
+      // steps down to minimal on hardware that cannot hold 60/90/120 Hz.
+      adaptiveQuality: true,
+      adaptiveConfig: GlassAdaptiveScopeConfig(
+        minQuality: GlassQuality.minimal,
+        maxQuality: GlassQuality.standard,
+        initialQuality: GlassQuality.standard,
+        targetFrameMs: displayFrameBudgetMs(),
+        onQualityChanged: kDebugMode || kProfileMode ? (from, to) => debugPrint('GlassQuality ${from.name} -> ${to.name}') : null,
+        debugLogDiagnostics: kDebugMode,
+      ),
     ),
   );
 
