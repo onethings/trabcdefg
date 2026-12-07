@@ -163,16 +163,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final provider = Provider.of<TraccarProvider>(context);
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-
-    // Filter events. getServerEventTypes() allocates a Set, so build it once
-    // here instead of inside the predicate where it ran per event.
-    final Set<String> serverEventTypes = provider.getServerEventTypes();
-    final displayedEvents = provider.events
-        .where((e) => _isEventVisible(e, serverEventTypes))
-        .toList();
 
     return Scaffold(
       extendBodyBehindAppBar: true,
@@ -230,56 +222,104 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
               onRefresh: () async {
                 await context.read<TraccarProvider>().fetchInitialData();
               },
-              child: displayedEvents.isEmpty
-                  ? ListView(
-                      physics: const AlwaysScrollableScrollPhysics(),
-                      children: [
-                        const SizedBox(height: 120),
-                        Column(
-                          mainAxisSize: MainAxisSize.min,
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(
-                              Icons.notifications_none_rounded,
-                              size: 64,
-                              color: Colors.grey.withValues(alpha: 0.5),
-                            ),
-                            const SizedBox(height: 16),
-                            Text(
-                              'dashboardNoEvents'.tr,
-                              style: const TextStyle(color: Colors.grey),
-                            ),
-                          ],
-                        ),
-                      ],
-                    )
-                  : ListView.builder(
-                      physics: const AlwaysScrollableScrollPhysics(),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 20,
-                        vertical: 12,
-                      ),
-                      itemCount: displayedEvents.length,
-                      itemBuilder: (context, index) {
-                        // Show latest events first
-                        final event = displayedEvents[
-                            displayedEvents.length - 1 - index];
-                        return _EventCard(
-                          event: event,
-                          provider: provider,
-                          timerDurationSec: _timerDurationSec,
-                          colorThresholds: _colorThresholds,
-                          cardFieldsOrder: _cardFieldsOrder,
-                          visibleFields: _visibleFields,
-                        );
-                      },
-                    ),
+              // Only the event list, the device names it shows and the server
+              // filter rebuild this page. Position packets no longer do.
+              child: Selector<TraccarProvider, _EventsSignature>(
+                selector: (_, provider) => _EventsSignature.of(provider),
+                builder: (context, _, _) => _buildEventList(context),
+              ),
             ),
           ),
         ],
       ),
     );
   }
+
+  Widget _buildEventList(BuildContext context) {
+    final provider = context.read<TraccarProvider>();
+
+    // getServerEventTypes() allocates a Set, so build it once here instead of
+    // inside the predicate where it ran per event.
+    final Set<String> serverEventTypes = provider.getServerEventTypes();
+    final displayedEvents = provider.events.where((e) => _isEventVisible(e, serverEventTypes)).toList();
+
+    if (displayedEvents.isEmpty) {
+      return ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        children: [
+          const SizedBox(height: 120),
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                Icons.notifications_none_rounded,
+                size: 64,
+                color: Colors.grey.withValues(alpha: 0.5),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                'dashboardNoEvents'.tr,
+                style: const TextStyle(color: Colors.grey),
+              ),
+            ],
+          ),
+        ],
+      );
+    }
+
+    return ListView.builder(
+      physics: const AlwaysScrollableScrollPhysics(),
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+      itemCount: displayedEvents.length,
+      itemBuilder: (context, index) {
+        // Show latest events first
+        final event = displayedEvents[displayedEvents.length - 1 - index];
+        final api.Device? device = event.deviceId == null
+            ? null
+            : provider.devices.cast<api.Device?>().firstWhere(
+                (d) => d?.id == event.deviceId,
+                orElse: () => null,
+              );
+        return _EventCard(
+          event: event,
+          deviceName: device?.name,
+          geofenceName: provider.getGeofenceName(event.geofenceId),
+          timerDurationSec: _timerDurationSec,
+          colorThresholds: _colorThresholds,
+          cardFieldsOrder: _cardFieldsOrder,
+          visibleFields: _visibleFields,
+        );
+      },
+    );
+  }
+}
+
+/// What the event page depends on besides positions. Identity of the newest
+/// event plus the device/geofence/filter sets covers everything a card reads.
+class _EventsSignature {
+  const _EventsSignature(this.hash);
+
+  final int hash;
+
+  factory _EventsSignature.of(TraccarProvider provider) {
+    final List<api.Event> events = provider.events;
+    return _EventsSignature(
+      Object.hash(
+        events.length,
+        events.isEmpty ? 0 : events.last.id,
+        provider.devicesRevision,
+        Object.hashAllUnordered(provider.geofences.map((g) => '${g.id}:${g.name}')),
+        Object.hashAllUnordered(provider.serverNotifications.map((n) => n.type)),
+      ),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) => other is _EventsSignature && other.hash == hash;
+
+  @override
+  int get hashCode => hash;
 }
 
 // ---------------------------------------------------------------------------
@@ -287,7 +327,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
 // ---------------------------------------------------------------------------
 class _EventCard extends StatefulWidget {
   final api.Event event;
-  final TraccarProvider provider;
+  final String? deviceName;
+  final String? geofenceName;
   final int timerDurationSec;
   final Map<int, int> colorThresholds;
   final List<String> cardFieldsOrder;
@@ -295,7 +336,8 @@ class _EventCard extends StatefulWidget {
 
   const _EventCard({
     required this.event,
-    required this.provider,
+    required this.deviceName,
+    required this.geofenceName,
     required this.timerDurationSec,
     required this.colorThresholds,
     required this.cardFieldsOrder,
@@ -363,20 +405,11 @@ class _EventCardState extends State<_EventCard> {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
     final event = widget.event;
-    final provider = widget.provider;
     final remainingSecs = _remainingSecs;
     final timerColor = _timerColorFor(remainingSecs, widget.colorThresholds);
 
-    // Fetch data once
-    String? deviceName;
-    if (event.deviceId != null) {
-      final device = provider.devices.cast<api.Device?>().firstWhere(
-        (d) => d?.id == event.deviceId,
-        orElse: () => null,
-      );
-      deviceName = device?.name;
-    }
-    final geofenceName = provider.getGeofenceName(event.geofenceId);
+    final deviceName = widget.deviceName;
+    final geofenceName = widget.geofenceName;
     final eventType = eventTypeLabel(event.type);
     final timeStr = DateFormat.yMMMd().add_jm().format(
       event.eventTime?.toLocal() ?? DateTime.now(),

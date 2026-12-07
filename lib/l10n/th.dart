@@ -944,6 +944,7 @@ const Map<String, String> th = {
   "sharedClear": "ล้าง",
   "sharedMore": "เพิ่มเติม",
   "playbackPlay": "เล่น",
+  "playbackSpeed": "ความเร็ว",
   "playbackPause": "หยุดชั่วคราว",
   "diagnosticInfo": "ข้อมูลวินิจฉัย",
   "sharedShow": "แสดง",

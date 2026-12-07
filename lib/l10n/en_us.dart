@@ -946,6 +946,7 @@ const Map<String, String> enUs = {
   "sharedClear": "Clear",
   "sharedMore": "More",
   "playbackPlay": "Play",
+  "playbackSpeed": "Speed",
   "playbackPause": "Pause",
   "diagnosticInfo": "Diagnostic info",
   "sharedShow": "Show",

@@ -946,6 +946,7 @@ const Map<String, String> zhCN = {
   "sharedClear": "清除",
   "sharedMore": "更多",
   "playbackPlay": "播放",
+  "playbackSpeed": "速度",
   "playbackPause": "暂停",
   "diagnosticInfo": "诊断信息",
   "sharedShow": "显示",

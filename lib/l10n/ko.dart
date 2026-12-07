@@ -943,6 +943,7 @@ const Map<String, String> ko = {
   "sharedClear": "지우기",
   "sharedMore": "더 보기",
   "playbackPlay": "재생",
+  "playbackSpeed": "속도",
   "playbackPause": "일시정지",
   "diagnosticInfo": "진단 정보",
   "sharedShow": "표시",

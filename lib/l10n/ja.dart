@@ -943,6 +943,7 @@ const Map<String, String> ja = {
   "sharedClear": "クリア",
   "sharedMore": "その他",
   "playbackPlay": "再生",
+  "playbackSpeed": "速度",
   "playbackPause": "一時停止",
   "diagnosticInfo": "診断情報",
   "sharedShow": "表示",

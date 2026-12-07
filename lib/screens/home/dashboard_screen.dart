@@ -1,12 +1,14 @@
 import 'dart:ui';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 import 'package:trabcdefg/providers/traccar_provider.dart';
 import 'package:trabcdefg/src/generated_api/api.dart' as api;
+import 'package:trabcdefg/src/utils/app_clock.dart';
 import 'package:trabcdefg/src/utils/status_utils.dart';
 
 import '../notifications_screen.dart';
@@ -16,30 +18,8 @@ class DashboardScreen extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final provider = Provider.of<TraccarProvider>(context);
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-
-    final DateTime now = DateTime.now().toUtc();
-    var onlineCount = 0;
-    var offlineCount = 0;
-    for (final api.Device device in provider.devices) {
-      final api.Position? position = device.id == null ? null : provider.getPosition(device.id!);
-      switch (resolveDeviceStatus(device, position, now)) {
-        case 'online':
-          onlineCount++;
-        case 'offline':
-          offlineCount++;
-        default:
-          break;
-      }
-    }
-    final movingCount = provider.positions.where((p) => (p.speed ?? 0.0) > 1.0).length;
-    final totalCount = provider.devices.length;
-
-    // 今日里程來自 /reports/summary；positions 的 totalDistance 是累計里程，不能拿來當今日
-    final double totalKm = provider.todayMileageKm.values.fold(0, (sum, km) => sum + km);
-    final String distanceLabel = provider.isLoadingTodayMileage && provider.todayMileageKm.isEmpty ? '—' : '${totalKm.toStringAsFixed(1)} ${'sharedKm'.tr}';
 
     return Scaffold(
       extendBodyBehindAppBar: true,
@@ -63,31 +43,44 @@ class DashboardScreen extends StatelessWidget {
           SafeArea(
             child: RefreshIndicator(
               onRefresh: () async {
+                final TraccarProvider provider = context.read<TraccarProvider>();
                 await provider.fetchInitialData();
                 await provider.fetchTodayMileage();
               },
               child: SingleChildScrollView(
                 physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    _buildGreeting(provider, theme),
-                    const SizedBox(height: 24),
-                    _buildStatusSection(context, onlineCount, movingCount, offlineCount, totalCount),
-                    const SizedBox(height: 24),
-                    _buildSummaryCard(context, 'dashboardTodayDistance'.tr, distanceLabel, Icons.auto_graph_rounded, theme.colorScheme.primary),
-                    const SizedBox(height: 24),
-                    Text('sharedAlarms'.tr, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 12),
-                    _buildAlarmList(context, provider),
-                  ],
+                // The minute tick keeps "offline" honest for a device that
+                // stopped reporting; the Selector keeps position packets out.
+                child: ValueListenableBuilder<DateTime>(
+                  valueListenable: AppClock.instance.minutes,
+                  builder: (context, _, _) => Selector<TraccarProvider, _DashboardView>(
+                    selector: (_, provider) => _DashboardView.of(provider),
+                    builder: (context, view, _) => _buildBody(context, view, theme),
+                  ),
                 ),
               ),
             ),
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildBody(BuildContext context, _DashboardView view, ThemeData theme) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildGreeting(view, theme),
+        const SizedBox(height: 24),
+        _buildStatusSection(context, view.online, view.moving, view.offline, view.total),
+        const SizedBox(height: 24),
+        _buildSummaryCard(context, 'dashboardTodayDistance'.tr, view.distanceLabel, Icons.auto_graph_rounded, theme.colorScheme.primary),
+        const SizedBox(height: 24),
+        Text('sharedAlarms'.tr, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+        const SizedBox(height: 12),
+        _buildAlarmList(context, view),
+      ],
     );
   }
 
@@ -99,12 +92,11 @@ class DashboardScreen extends StatelessWidget {
     );
   }
 
-  Widget _buildGreeting(TraccarProvider provider, ThemeData theme) {
-    final name = provider.currentUser?.name ?? 'Admin';
+  Widget _buildGreeting(_DashboardView view, ThemeData theme) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text('${'dashboardHello'.tr}, $name 👋', style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w800, letterSpacing: -1)),
+        Text('${'dashboardHello'.tr}, ${view.greetingName} 👋', style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w800, letterSpacing: -1)),
         Text('dashboardWelcomeBack'.tr, style: TextStyle(color: theme.colorScheme.onSurfaceVariant)),
       ],
     );
@@ -180,9 +172,8 @@ class DashboardScreen extends StatelessWidget {
     );
   }
 
-  Widget _buildAlarmList(BuildContext context, TraccarProvider provider) {
-    final latestEvents = provider.latestDeviceEvent;
-    if (latestEvents.isEmpty) {
+  Widget _buildAlarmList(BuildContext context, _DashboardView view) {
+    if (view.alarms.isEmpty) {
       return Container(
         height: 100,
         alignment: Alignment.center,
@@ -193,21 +184,10 @@ class DashboardScreen extends StatelessWidget {
     return ListView.builder(
       shrinkWrap: true,
       physics: const NeverScrollableScrollPhysics(),
-      itemCount: latestEvents.entries.length,
+      itemCount: view.alarms.length,
       itemBuilder: (context, index) {
-        final entry = latestEvents.entries.elementAt(index);
-        final event = entry.value;
-        final deviceId = entry.key;
-
-        // Find device name (license plate)
-        final device = provider.devices.cast<api.Device?>().firstWhere((d) => d?.id == deviceId, orElse: () => null);
-        final deviceName = device?.name ?? '—';
-
-        // Find the geofence name
-        final geofenceName = provider.getGeofenceName(event.geofenceId);
-
-        final eventTime = event.eventTime?.toLocal();
-        final timeAgo = eventTime != null ? _formatTimeAgo(eventTime) : '—';
+        final _AlarmRow alarm = view.alarms[index];
+        final String timeAgo = alarm.eventTime != null ? _formatTimeAgo(alarm.eventTime!) : '—';
 
         return Container(
           margin: const EdgeInsets.only(bottom: 12),
@@ -222,7 +202,7 @@ class DashboardScreen extends StatelessWidget {
               Container(
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(color: Theme.of(context).colorScheme.error.withValues(alpha: 0.1), borderRadius: BorderRadius.circular(12)),
-                child: Icon(_getAlarmIcon(event.type), size: 20, color: Theme.of(context).colorScheme.error),
+                child: Icon(_getAlarmIcon(alarm.type), size: 20, color: Theme.of(context).colorScheme.error),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -230,18 +210,18 @@ class DashboardScreen extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      deviceName,
+                      alarm.deviceName,
                       style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                       overflow: TextOverflow.ellipsis,
                     ),
-                    if (geofenceName != null) ...[
+                    if (alarm.geofenceName != null) ...[
                       const SizedBox(height: 2),
                       Row(
                         children: [
                           Icon(Icons.flag_rounded, size: 11, color: Theme.of(context).colorScheme.secondary),
                           const SizedBox(width: 3),
                           Text(
-                            geofenceName,
+                            alarm.geofenceName!,
                             style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: Theme.of(context).colorScheme.secondary),
                           ),
                         ],
@@ -249,7 +229,7 @@ class DashboardScreen extends StatelessWidget {
                     ],
                     const SizedBox(height: 2),
                     Text(
-                      (event.type ?? 'unknownEvent').tr,
+                      (alarm.type ?? 'unknownEvent').tr,
                       style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant),
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -301,4 +281,111 @@ class DashboardScreen extends StatelessWidget {
       return DateFormat.MMMd().add_jm().format(dateTime);
     }
   }
+}
+
+/// Everything the dashboard shows, derived from the provider in one pass. The
+/// Selector compares this, so a position packet that moves nothing on the
+/// dashboard does not rebuild it.
+class _DashboardView {
+  const _DashboardView({
+    required this.greetingName,
+    required this.online,
+    required this.moving,
+    required this.offline,
+    required this.total,
+    required this.distanceLabel,
+    required this.alarms,
+  });
+
+  final String greetingName;
+  final int online;
+  final int moving;
+  final int offline;
+  final int total;
+  final String distanceLabel;
+  final List<_AlarmRow> alarms;
+
+  factory _DashboardView.of(TraccarProvider provider) {
+    final DateTime now = DateTime.now().toUtc();
+    int online = 0;
+    int offline = 0;
+    for (final api.Device device in provider.devices) {
+      final api.Position? position = device.id == null ? null : provider.getPosition(device.id!);
+      switch (resolveDeviceStatus(device, position, now)) {
+        case 'online':
+          online++;
+        case 'offline':
+          offline++;
+        default:
+          break;
+      }
+    }
+    final int moving = provider.positions.where((p) => (p.speed ?? 0.0) > 1.0).length;
+
+    // 今日里程來自 /reports/summary；positions 的 totalDistance 是累計里程，不能拿來當今日
+    final double totalKm = provider.todayMileageKm.values.fold(0, (sum, km) => sum + km);
+    final String distanceLabel = provider.isLoadingTodayMileage && provider.todayMileageKm.isEmpty ? '—' : '${totalKm.toStringAsFixed(1)} ${'sharedKm'.tr}';
+
+    final List<_AlarmRow> alarms = <_AlarmRow>[];
+    for (final MapEntry<int, api.Event> entry in provider.latestDeviceEvent.entries) {
+      final api.Event event = entry.value;
+      final api.Device? device = provider.devices.cast<api.Device?>().firstWhere((d) => d?.id == entry.key, orElse: () => null);
+      alarms.add(
+        _AlarmRow(
+          deviceId: entry.key,
+          deviceName: device?.name ?? '—',
+          geofenceName: provider.getGeofenceName(event.geofenceId),
+          type: event.type,
+          eventTime: event.eventTime,
+        ),
+      );
+    }
+
+    return _DashboardView(
+      greetingName: provider.currentUser?.name ?? 'Admin',
+      online: online,
+      moving: moving,
+      offline: offline,
+      total: provider.devices.length,
+      distanceLabel: distanceLabel,
+      alarms: alarms,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is _DashboardView &&
+      other.greetingName == greetingName &&
+      other.online == online &&
+      other.moving == moving &&
+      other.offline == offline &&
+      other.total == total &&
+      other.distanceLabel == distanceLabel &&
+      listEquals(other.alarms, alarms);
+
+  @override
+  int get hashCode => Object.hash(greetingName, online, moving, offline, total, distanceLabel, Object.hashAllUnordered(alarms));
+}
+
+/// One row in the dashboard's alarm list.
+class _AlarmRow {
+  const _AlarmRow({required this.deviceId, required this.deviceName, required this.geofenceName, required this.type, required this.eventTime});
+
+  final int deviceId;
+  final String deviceName;
+  final String? geofenceName;
+  final String? type;
+  final DateTime? eventTime;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _AlarmRow &&
+      other.deviceId == deviceId &&
+      other.deviceName == deviceName &&
+      other.geofenceName == geofenceName &&
+      other.type == type &&
+      other.eventTime == eventTime;
+
+  @override
+  int get hashCode => Object.hash(deviceId, deviceName, geofenceName, type, eventTime);
 }

@@ -17,6 +17,7 @@ import 'package:trabcdefg/screens/settings/add_device_screen.dart';
 import 'package:trabcdefg/services/feedback.dart';
 import 'package:trabcdefg/services/map_navigation.dart';
 import 'package:trabcdefg/src/generated_api/api.dart' as api;
+import 'package:trabcdefg/src/utils/app_clock.dart';
 import 'package:trabcdefg/src/utils/status_utils.dart';
 import 'package:trabcdefg/widgets/offline_address_service.dart';
 import 'package:trabcdefg/widgets/skeleton.dart';
@@ -36,7 +37,6 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
   int _selectedStatus = 0;
   bool _showMileage = false;
   int _mileageDays = 1; // 1 = today, 3 = last 3 days
-  final Map<int, double> _mileageMap = {}; // deviceId -> distance in km
   final bool _isLoadingMileage = false;
   final Map<String, String> _addressCache = {};
 
@@ -109,7 +109,6 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
     try {
       await context.read<TraccarProvider>().fetchInitialData();
       if (_showMileage) {
-        _mileageMap.clear();
         await _fetchMileageData();
       }
     } catch (_) {
@@ -125,25 +124,75 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final traccarProvider = Provider.of<TraccarProvider>(context);
     final bool simpleMode = context.watch<SettingsProvider>().simpleMode;
 
+    // The minute tick rebuilds the screen so a device that went quiet flips to
+    // offline within a minute. Everything else subscribes per row.
     return Scaffold(
       body: SafeArea(
         bottom: false,
-        child: Column(
-          children: [
-            _buildSearchBar(simpleMode),
-            // 篩選 chip 與里程量測在簡易模式收起來，搜尋框仍可找車。
-            if (!simpleMode) _buildFilterAndToggle(traccarProvider),
-            Expanded(child: _buildBody(traccarProvider, simpleMode)),
-          ],
+        child: ValueListenableBuilder<DateTime>(
+          valueListenable: AppClock.instance.minutes,
+          builder: (context, _, _) => Column(
+            children: [
+              _buildSearchBar(simpleMode),
+              // 篩選 chip 與里程量測在簡易模式收起來，搜尋框仍可找車。
+              if (!simpleMode) _buildFilterAndToggle(),
+              Expanded(child: _buildList(simpleMode)),
+            ],
+          ),
         ),
       ),
     );
   }
 
-  Widget _buildBody(TraccarProvider provider, bool simpleMode) {
+  /// Counts behind the filter chips. Rebuilds the chips only when a count moves,
+  /// not on every position packet.
+  Widget _buildFilterAndToggle() {
+    return Selector<TraccarProvider, _StatusCounts>(
+      selector: (_, provider) => _StatusCounts.fromProvider(provider, DateTime.now().toUtc()),
+      builder: (context, counts, _) {
+        final labels = ['deviceStatusAll'.tr, 'deviceStatusOnline'.tr, 'deviceStatusOffline'.tr, 'deviceStatusUnknown'.tr, 'deviceStatusFavorite'.tr];
+        return SizedBox(
+          height: 48,
+          child: ListView.builder(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            itemCount: labels.length,
+            itemBuilder: (context, index) {
+              final selected = _selectedStatus == index;
+              return Padding(
+                padding: const EdgeInsets.only(right: 8),
+                child: ChoiceChip(
+                  label: Text('${labels[index]}  ${counts.at(index)}'),
+                  selected: selected,
+                  showCheckmark: false,
+                  labelStyle: TextStyle(fontSize: 12, fontWeight: selected ? FontWeight.w600 : FontWeight.w500, color: selected ? Theme.of(context).colorScheme.onPrimary : Theme.of(context).colorScheme.onSurfaceVariant),
+                  selectedColor: Theme.of(context).colorScheme.primary,
+                  backgroundColor: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: 0.65),
+                  side: BorderSide.none,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+                  onSelected: (_) => setState(() => _selectedStatus = index),
+                ),
+              );
+            },
+          ),
+        );
+      },
+    );
+  }
+
+  /// The list body rebuilds only when the device set or the filters move. A
+  /// position packet reaches the row that owns it, not the whole list.
+  Widget _buildList(bool simpleMode) {
+    return Selector<TraccarProvider, _ListSignature>(
+      selector: (_, provider) => _ListSignature.of(provider),
+      builder: (context, signature, _) => _buildBody(simpleMode),
+    );
+  }
+
+  Widget _buildBody(bool simpleMode) {
+    final provider = context.read<TraccarProvider>();
     if (provider.isLoading && provider.devices.isEmpty) {
       return const _DeviceListSkeleton();
     }
@@ -218,18 +267,27 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
               physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsetsDirectional.fromSTEB(12, 4, 12, 100),
               itemCount: filteredDevices.length,
-              itemBuilder: (context, index) {
-                final device = filteredDevices[index];
-                final position = provider.getPosition(device.id!);
-                return _buildDeviceCard(device, position, provider, now, simpleMode);
-              },
+              itemBuilder: (context, index) => _buildCard(filteredDevices[index], simpleMode),
             ),
     );
   }
 
-  Widget _buildDeviceCard(api.Device device, api.Position? position, TraccarProvider provider, DateTime now, bool simpleMode) {
-    final isFavorite = provider.isFavorite(device.id!);
+  Widget _buildCard(api.Device device, bool simpleMode) {
+    return Selector<TraccarProvider, _DeviceCardData>(
+      selector: (_, provider) => _DeviceCardData(
+        position: provider.getPosition(device.id!),
+        isFavorite: provider.isFavorite(device.id!),
+        mileageKm: _showMileage ? provider.mileageMap[device.id!] : null,
+      ),
+      builder: (context, data, _) => _buildDeviceCard(device, data, simpleMode),
+    );
+  }
+
+  Widget _buildDeviceCard(api.Device device, _DeviceCardData data, bool simpleMode) {
+    final api.Position? position = data.position;
+    final bool isFavorite = data.isFavorite;
     final theme = Theme.of(context);
+    final DateTime now = DateTime.now().toUtc();
     final status = resolveDeviceStatus(device, position, now);
     final statusLabel = switch (status) {
       'online' => 'deviceStatusOnline'.tr,
@@ -292,7 +350,7 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
                                 padding: const EdgeInsets.only(left: 8),
                                 constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
                                 icon: Icon(isFavorite ? CupertinoIcons.heart_fill : CupertinoIcons.heart, color: isFavorite ? theme.colorScheme.error : theme.colorScheme.outline, size: 20),
-                                onPressed: () => provider.toggleFavorite(device.id!),
+                                onPressed: () => context.read<TraccarProvider>().toggleFavorite(device.id!),
                               ),
                           ],
                         ),
@@ -322,7 +380,7 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
                 children: [
                   Icon(CupertinoIcons.location_solid, size: 14, color: theme.colorScheme.outline),
                   const SizedBox(width: 7),
-                  Expanded(child: _buildAddressWidget(position?.latitude, position?.longitude)),
+                  Expanded(child: _DeviceAddressText(lat: position?.latitude, lon: position?.longitude, cache: _addressCache)),
                 ],
               ),
               const SizedBox(height: 8),
@@ -331,7 +389,7 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
                   Icon(Icons.schedule_rounded, size: 13, color: theme.colorScheme.outline),
                   const SizedBox(width: 5),
                   Expanded(child: _DeviceTimeAgoText(lastUpdate: lastUpdate)),
-                  if (_showMileage) _buildMileageWidget(device.id!),
+                  if (_showMileage) _buildMileageWidget(data.mileageKm),
                 ],
               ),
             ],
@@ -424,33 +482,8 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
     Get.to(() => const CommandScreen());
   }
 
-  Widget _buildAddressWidget(num? lat, num? lon) {
-    if (lat == null || lon == null) {
-      return _addressText('sharedNoData'.tr);
-    }
-    final cacheKey = "${lat.toStringAsFixed(5)}_${lon.toStringAsFixed(5)}";
-    if (_addressCache.containsKey(cacheKey)) {
-      return _addressText(_addressCache[cacheKey]!);
-    }
-    return FutureBuilder<String>(future: _getAddressAsync(lat, lon, cacheKey), builder: (context, snapshot) => _addressText(snapshot.data ?? '...'));
-  }
-
-  Future<String> _getAddressAsync(num lat, num lon, String cacheKey) async {
-    final address = await OfflineAddressService.getAddress(lat.toDouble(), lon.toDouble());
-    if (mounted) {
-      setState(() {
-        _addressCache[cacheKey] = address;
-      });
-    }
-    return address;
-  }
-
-  Widget _addressText(String text) => Text(text, style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant, fontSize: 12), maxLines: 1, overflow: TextOverflow.ellipsis);
-
-  Widget _buildMileageWidget(int deviceId) {
-    final traccarProvider = Provider.of<TraccarProvider>(context);
-    final mileage = traccarProvider.mileageMap[deviceId];
-    if (mileage == null) return const SizedBox.shrink();
+  Widget _buildMileageWidget(double? mileageKm) {
+    if (mileageKm == null) return const SizedBox.shrink();
 
     final mileageLabel = _mileageDays == 1 ? 'dashboardTodayDistance'.tr : '${'dashboardTodayDistance'.tr} (3 ${'sharedDays'.tr})';
 
@@ -459,55 +492,10 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
         Icon(Icons.route_outlined, size: 14, color: Theme.of(context).colorScheme.primary),
         const SizedBox(width: 4),
         Text(
-          '$mileageLabel: ${mileage.toStringAsFixed(1)} ${'sharedKm'.tr}',
+          '$mileageLabel: ${mileageKm.toStringAsFixed(1)} ${'sharedKm'.tr}',
           style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.primary, fontWeight: FontWeight.w500),
         ),
       ],
-    );
-  }
-
-  Widget _buildFilterAndToggle(TraccarProvider provider) {
-    final now = DateTime.now().toUtc();
-    final counts = List<int>.filled(5, 0);
-    for (final device in provider.devices) {
-      counts[0]++;
-      final status = resolveDeviceStatus(device, provider.getPosition(device.id!), now);
-      switch (status) {
-        case 'online':
-          counts[1]++;
-        case 'offline':
-          counts[2]++;
-        default:
-          counts[3]++;
-      }
-      if (provider.isFavorite(device.id!)) counts[4]++;
-    }
-    final labels = ['deviceStatusAll'.tr, 'deviceStatusOnline'.tr, 'deviceStatusOffline'.tr, 'deviceStatusUnknown'.tr, 'deviceStatusFavorite'.tr];
-
-    return SizedBox(
-      height: 48,
-      child: ListView.builder(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        itemCount: labels.length,
-        itemBuilder: (context, index) {
-          final selected = _selectedStatus == index;
-          return Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: ChoiceChip(
-              label: Text('${labels[index]}  ${counts[index]}'),
-              selected: selected,
-              showCheckmark: false,
-              labelStyle: TextStyle(fontSize: 12, fontWeight: selected ? FontWeight.w600 : FontWeight.w500, color: selected ? Theme.of(context).colorScheme.onPrimary : Theme.of(context).colorScheme.onSurfaceVariant),
-              selectedColor: Theme.of(context).colorScheme.primary,
-              backgroundColor: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: 0.65),
-              side: BorderSide.none,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-              onSelected: (_) => setState(() => _selectedStatus = index),
-            ),
-          );
-        },
-      ),
     );
   }
 
@@ -590,42 +578,115 @@ class _DeviceListScreenState extends State<DeviceListScreen> {
 
 enum _CardAction { navigate, share, command }
 
-class _DeviceTimeAgoText extends StatefulWidget {
+/// The provider values the list body itself depends on. Device id and revision
+/// cover the device objects; a position packet changes none of these.
+class _ListSignature {
+  const _ListSignature(this.hash);
+
+  final int hash;
+
+  factory _ListSignature.of(TraccarProvider provider) {
+    return _ListSignature(
+      Object.hash(
+        provider.devicesRevision,
+        provider.devices.length,
+        provider.isLoading,
+        provider.loadError,
+        Object.hashAllUnordered(provider.favoriteDeviceIds),
+        provider.mileageRevision,
+      ),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) => other is _ListSignature && other.hash == hash;
+
+  @override
+  int get hashCode => hash;
+}
+
+/// Live values for one card. Identity of the position object matters: the
+/// provider replaces it on every packet, so a new instance is a real change.
+class _DeviceCardData {
+  const _DeviceCardData({required this.position, required this.isFavorite, required this.mileageKm});
+
+  final api.Position? position;
+  final bool isFavorite;
+  final double? mileageKm;
+
+  @override
+  bool operator ==(Object other) =>
+      other is _DeviceCardData && identical(other.position, position) && other.isFavorite == isFavorite && other.mileageKm == mileageKm;
+
+  @override
+  int get hashCode => Object.hash(identityHashCode(position), isFavorite, mileageKm);
+}
+
+/// Counts shown on the filter chips.
+class _StatusCounts {
+  const _StatusCounts(this.all, this.online, this.offline, this.unknown, this.favorite);
+
+  final int all;
+  final int online;
+  final int offline;
+  final int unknown;
+  final int favorite;
+
+  int at(int index) => switch (index) {
+    0 => all,
+    1 => online,
+    2 => offline,
+    3 => unknown,
+    _ => favorite,
+  };
+
+  factory _StatusCounts.fromProvider(TraccarProvider provider, DateTime nowUtc) {
+    int online = 0;
+    int offline = 0;
+    int unknown = 0;
+    int favorite = 0;
+    for (final api.Device device in provider.devices) {
+      final String status = resolveDeviceStatus(device, provider.getPosition(device.id!), nowUtc);
+      switch (status) {
+        case 'online':
+          online++;
+        case 'offline':
+          offline++;
+        default:
+          unknown++;
+      }
+      if (provider.isFavorite(device.id!)) favorite++;
+    }
+    return _StatusCounts(provider.devices.length, online, offline, unknown, favorite);
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is _StatusCounts && other.all == all && other.online == online && other.offline == offline && other.unknown == unknown && other.favorite == favorite;
+
+  @override
+  int get hashCode => Object.hash(all, online, offline, unknown, favorite);
+}
+
+class _DeviceTimeAgoText extends StatelessWidget {
   final DateTime? lastUpdate;
 
   const _DeviceTimeAgoText({required this.lastUpdate});
 
   @override
-  State<_DeviceTimeAgoText> createState() => _DeviceTimeAgoTextState();
-}
-
-class _DeviceTimeAgoTextState extends State<_DeviceTimeAgoText> {
-  Timer? _timer;
-
-  @override
-  void initState() {
-    super.initState();
-    _timer = Timer.periodic(const Duration(minutes: 1), (_) {
-      if (mounted) setState(() {});
-    });
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final lastSeen = widget.lastUpdate == null ? '--' : timeago.format(widget.lastUpdate!, locale: Get.locale?.languageCode ?? 'zh');
-
-    return Text(lastSeen, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.outline, fontSize: 11));
+    return ValueListenableBuilder<DateTime>(
+      valueListenable: AppClock.instance.minutes,
+      builder: (context, _, _) {
+        final theme = Theme.of(context);
+        final lastSeen = lastUpdate == null ? '--' : timeago.format(lastUpdate!, locale: Get.locale?.languageCode ?? 'zh');
+        return Text(lastSeen, style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.outline, fontSize: 11));
+      },
+    );
   }
 }
 
-class _AccTimerBadge extends StatefulWidget {
+class _AccTimerBadge extends StatelessWidget {
   final double speed;
   final bool isStale;
   final bool isOn;
@@ -635,61 +696,88 @@ class _AccTimerBadge extends StatefulWidget {
   const _AccTimerBadge({required this.speed, required this.isStale, required this.isOn, required this.lastUpdate, required this.baseColor});
 
   @override
-  _AccTimerBadgeState createState() => _AccTimerBadgeState();
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<DateTime>(
+      valueListenable: AppClock.instance.seconds,
+      builder: (context, now, _) {
+        final isMoving = !isStale && speed > 2;
+        String timerText = "";
+        if (!isStale && isOn && lastUpdate != null && !isMoving) {
+          final d = now.toUtc().difference(lastUpdate!);
+          timerText = " ${d.inMinutes} m ${d.inSeconds % 60}s";
+        }
+
+        return Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(color: (isMoving ? Colors.green : baseColor).withValues(alpha: 0.1), borderRadius: BorderRadius.circular(8)),
+          child: Text(
+            isMoving ? "${speed.toStringAsFixed(0)} ${'sharedKmh'.tr}" : (isStale ? 'deviceStatusOfflineUpper'.tr : (isOn ? "${'deviceStatusAccOn'.tr}$timerText" : 'alarmParking'.tr)),
+            style: TextStyle(color: isMoving ? Colors.green : baseColor, fontWeight: FontWeight.bold, fontSize: 11),
+          ),
+        );
+      },
+    );
+  }
 }
 
-class _AccTimerBadgeState extends State<_AccTimerBadge> {
-  Timer? _timer;
+/// Address for one card. The lookup future lives in this widget, so a parent
+/// rebuild cannot restart it, and the shared cache fills silently.
+class _DeviceAddressText extends StatefulWidget {
+  final num? lat;
+  final num? lon;
+  final Map<String, String> cache;
+
+  const _DeviceAddressText({required this.lat, required this.lon, required this.cache});
+
+  @override
+  State<_DeviceAddressText> createState() => _DeviceAddressTextState();
+}
+
+class _DeviceAddressTextState extends State<_DeviceAddressText> {
+  String? _text;
+  String _key = '';
 
   @override
   void initState() {
     super.initState();
-    _startTimerIfNeeded();
-  }
-
-  void _startTimerIfNeeded() {
-    if (widget.isOn && !widget.isStale && widget.lastUpdate != null) {
-      _timer ??= Timer.periodic(const Duration(seconds: 1), (_) {
-        if (mounted) setState(() {});
-      });
-    }
+    _load();
   }
 
   @override
-  void didUpdateWidget(_AccTimerBadge oldWidget) {
+  void didUpdateWidget(covariant _DeviceAddressText oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.isOn && !widget.isStale && widget.lastUpdate != null) {
-      _startTimerIfNeeded();
-    } else {
-      _timer?.cancel();
-      _timer = null;
-    }
+    if (widget.lat != oldWidget.lat || widget.lon != oldWidget.lon) _load();
   }
 
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
+  void _load() {
+    final num? lat = widget.lat;
+    final num? lon = widget.lon;
+    if (lat == null || lon == null) {
+      _text = null;
+      _key = '';
+      return;
+    }
+
+    final String key = '${lat.toStringAsFixed(5)}_${lon.toStringAsFixed(5)}';
+    _key = key;
+    final String? cached = widget.cache[key];
+    if (cached != null) {
+      _text = cached;
+      return;
+    }
+
+    _text = null;
+    OfflineAddressService.getAddress(lat.toDouble(), lon.toDouble()).then((address) {
+      widget.cache[key] = address;
+      if (!mounted || _key != key) return;
+      setState(() => _text = address);
+    });
   }
 
   @override
   Widget build(BuildContext context) {
-    final isMoving = !widget.isStale && widget.speed > 2;
-    String timerText = "";
-    if (!widget.isStale && widget.isOn && widget.lastUpdate != null && !isMoving) {
-      final now = DateTime.now().toUtc();
-      final d = now.difference(widget.lastUpdate!);
-      timerText = " ${d.inMinutes} m ${d.inSeconds % 60}s";
-    }
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(color: (isMoving ? Colors.green : widget.baseColor).withValues(alpha: 0.1), borderRadius: BorderRadius.circular(8)),
-      child: Text(
-        isMoving ? "${widget.speed.toStringAsFixed(0)} ${'sharedKmh'.tr}" : (widget.isStale ? 'deviceStatusOfflineUpper'.tr : (widget.isOn ? "${'deviceStatusAccOn'.tr}$timerText" : 'alarmParking'.tr)),
-        style: TextStyle(color: isMoving ? Colors.green : widget.baseColor, fontWeight: FontWeight.bold, fontSize: 11),
-      ),
-    );
+    final String text = widget.lat == null || widget.lon == null ? 'sharedNoData'.tr : (_text ?? '...');
+    return Text(text, style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant, fontSize: 12), maxLines: 1, overflow: TextOverflow.ellipsis);
   }
 }
 

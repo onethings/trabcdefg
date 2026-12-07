@@ -946,6 +946,7 @@ const Map<String, String> zhTw = {
   "sharedClear": "清除",
   "sharedMore": "更多",
   "playbackPlay": "播放",
+  "playbackSpeed": "速度",
   "playbackPause": "暫停",
   "diagnosticInfo": "診斷資訊",
   "sharedShow": "顯示",

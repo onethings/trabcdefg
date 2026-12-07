@@ -41,6 +41,7 @@ import 'package:trabcdefg/services/localization_service.dart';
 import 'package:trabcdefg/services/map_navigation.dart';
 import 'package:trabcdefg/services/websocket_service.dart';
 import 'package:trabcdefg/src/generated_api/api.dart' as api;
+import 'package:trabcdefg/src/utils/frame_stats.dart';
 
 final Set<String> _registeredTimeagoLocales = <String>{};
 bool _timeagoAllRegistered = false;
@@ -186,6 +187,10 @@ void main() async {
   if (kReleaseMode) {
     debugPrint = (String? message, {int? wrapWidth}) {};
   }
+
+  // Profile builds read a frame summary every 15 s from the console. Debug
+  // builds only collect, so a normal debug run stays quiet.
+  FrameStats.instance.install(reportInterval: kProfileMode ? const Duration(seconds: 15) : null);
 
   // 平行執行冷啟動首屏真正需要的最小初始化集合
   final results = await Future.wait([

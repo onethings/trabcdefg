@@ -161,6 +161,11 @@ class TraccarProvider with ChangeNotifier, WidgetsBindingObserver {
   final Map<int, double> _mileageMap = {};
   Map<int, double> get mileageMap => _mileageMap;
 
+  /// Bumped when [mileageMap] changes, so the device list can skip rebuilding
+  /// on position packets that leave the mileage untouched.
+  int _mileageRevision = 0;
+  int get mileageRevision => _mileageRevision;
+
   // 今日里程：與 _mileageMap 分開存放，因為 device_list_screen 會用其他天數覆寫後者
   final Map<int, double> _todayMileageKm = {};
   Map<int, double> get todayMileageKm => _todayMileageKm;
@@ -200,6 +205,7 @@ class TraccarProvider with ChangeNotifier, WidgetsBindingObserver {
           }
         }
       }
+      _mileageRevision++;
     } catch (e) {
       debugPrint('Failed to fetch mileage: $e');
     } finally {
@@ -210,6 +216,7 @@ class TraccarProvider with ChangeNotifier, WidgetsBindingObserver {
 
   void clearMileageMap() {
     _mileageMap.clear();
+    _mileageRevision++;
     notifyListeners();
   }
 

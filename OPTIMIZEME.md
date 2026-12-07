@@ -391,6 +391,20 @@ scripts/measure_memory.sh after 5 com.example.trabcdefg 600
 
 **畫面不變的證據。** 地圖頁、裝置清單、通知頁、軌跡回放各截一張改前改後，逐像素比對。
 
+### 幀時間量測（本輪新增）
+
+記憶體量測解析不出「滑起來順不順」，所以另外補了兩條 jank 量測路。
+
+- `flutter run --profile` 時，`lib/src/utils/frame_stats.dart` 每 15 秒在 console 印一行 `FrameStats frames=... janky=... build p50/p95/p99=... raster p50/p95/p99=... budget=...`。它用 `SchedulerBinding.addTimingsCallback` 收 `FrameTiming`，jank 的定義是 build 加 raster 超過當前螢幕刷新率給的預算（120 Hz 是 8.3 ms）。debug 建置只收集不打印，release 建置完全不安裝。聚合邏輯是純函式，有 `test/frame_stats_test.dart` 五個案例。
+- `scripts/measure_frames.sh before 30 com.example.trabcdefg` 用 Android 自己的 `dumpsys gfxinfo` 取整個 app surface 的 janky 百分比與 p50/p90/p95/p99。它涵蓋 MapLibre 平台視圖；Flutter 的 `FrameTiming` 看不到原生地圖那一層。raw dump 落在 `build/frames/`。
+
+判讀規則。
+
+- 固定一支手機、一個劇本（啟動 → 裝置清單捲 10 秒 → 通知頁 → 地圖跟車 30 秒），改前改後各跑一次，次數與順序一致。
+- 看 janky 百分比與 p95，不看平均幀時間。平均值會被少數長幀拉平。
+- `gfxinfo` reset 之後必須讓畫面真的在動，否則分母太小、百分比失真。
+- 前後兩次都要在同一個電量區間。低電量下 CPU 降頻，jank 會整體上升。
+
 ### 一句提醒
 
 第一批做完就會有明顯差別，而且幾乎不可能弄壞畫面。第三批要一頁一頁來，一頁一個 commit，壞了只回退一頁。
@@ -414,8 +428,12 @@ scripts/measure_memory.sh after 5 com.example.trabcdefg 600
 - `lib/screens/home/dashboard_screen.dart`，P1-6
 - `lib/screens/reports/summary_report_screen.dart`、`lib/widgets/skeleton.dart`，P1-10
 - `lib/main.dart`，P1-7 的 `debugPrint` 全域守衛（但**不要**動國際化初始化）
+- `lib/src/utils/frame_stats.dart`，幀時間蒐集與聚合（新增，§8 在用）
+- `lib/src/utils/app_clock.dart`，共享 1 秒與 1 分鐘時鐘（新增）
 - `test/tile_cache_service_test.dart`，P0-1 的淘汰行為測試（新增）
+- `test/frame_stats_test.dart`、`test/app_clock_test.dart`，量測與時鐘的單元測試（新增）
 - `scripts/measure_memory.sh`，PSS 取樣與斜率摘要（新增，§8 在用）
+- `scripts/measure_frames.sh`，jank 比例取樣（新增，§8 在用）
 
 **不要改**：`lib/l10n/*`、`lib/main.dart:60` 的 `initializeDateFormatting`、地圖 marker 更新邏輯、`lib/src/utils/played_prefix.dart`、Android Gradle 縮減設定。
 
@@ -474,6 +492,22 @@ scripts/measure_memory.sh after 5 com.example.trabcdefg 600
 **兩條被推翻的路。** formatter 靜態快取會踩到執行期切換語系。debounce timer 的「null 才建立」會存到錯誤的縮放值（我原本在風險欄寫的「最終值相同」是錯的）。兩條都寫進對應章節。
 
 **第三批剩下的。** P1-1 的整頁訂閱拆解、P1-4（裝置清單的位址 widget 與計時器）、P1-6（儀表板拆訂閱）、P1-10（報表 DataTable 與骨架動畫）、P1-11（20 秒體檢）。這幾項都會動到畫面結構，建議每項一次 commit 並截圖比對。
+
+### 第三批第二段（已完成，本輪）
+
+| 項目 | 做了什麼 | 檔案 |
+| --- | --- | --- |
+| P1-1 | 通知頁不再訂閱整個 provider。改用 `Selector` 以「事件數、最新事件 id、裝置修訂號、地理圍欄與伺服器通知集合」當 key，位置封包不再重建整頁；卡片改收裝置名與地理圍欄名，不再自己翻 provider | `lib/screens/notifications_screen.dart` |
+| P1-4 | 裝置清單頁不再於 build 訂閱 `TraccarProvider`。列表本體用 `Selector` 蓋上裝置修訂號、載入狀態、favorites 與 mileage 修訂號；每張卡改用 `Selector` 只訂閱自己那台的位置物件、愛心與里程。位址查詢的 Future 從 build 移到卡片自己的 state，重建不會重開查詢，也不會再 `setState` 整頁 | `lib/screens/device_list_screen.dart` |
+| P1-4 | 每張卡的兩個計時器收成一個共享時鐘 `AppClock`（1 秒與 1 分鐘兩條 notifier，有人聽才起 Timer）。`AppClock` 有 `test/app_clock_test.dart` 兩個案例證明 unmount 後 Timer 會停 | `lib/src/utils/app_clock.dart`、`lib/screens/device_list_screen.dart` |
+| P1-6 | 儀表板不再訂閱整個 provider。統計、今日里程、告警列一次算成 `_DashboardView` 由 `Selector` 比較；每分鐘的 `AppClock.minutes` 只為了讓「10 分鐘無回報轉離線」的判斷準時發生。AppBar 的 `BackdropFilter` 不再每包重建 | `lib/screens/home/dashboard_screen.dart` |
+| 里程修訂號 | `_mileageMap` 變動時 bump `mileageRevision`，讓裝置清單不必為每個位置封包檢查里程 | `lib/providers/traccar_provider.dart` |
+| 量測 | 新增 `FrameTiming` 蒐集器與 `scripts/measure_frames.sh`（見 §8） | `lib/src/utils/frame_stats.dart`、`scripts/measure_frames.sh` |
+| 既有 bug | `history_route_screen.dart` 的倍速 tooltip 用了 `'playbackSpeed'.tr`，但 en_US 缺這個 key，`test/l10n_keys_test.dart` 一直紅。補上 en_US/ja/ko/my/th/zh/zh_tw 七個語系 | `lib/l10n/*.dart` |
+
+**驗證結果。** `flutter test` 124 passed（改動前 116 passed、1 failed，失敗就是上面那個 l10n key）；`dart analyze lib test` 0 error、0 warning，info 與改動前同類（既有 deprecation 與 `use_build_context_synchronously`）。新增測試 7 個（frame_stats 5、app_clock 2）。`flutter build apk --debug` 通過。
+
+**這一段的證據等級。** 重建拓撲的改動只到「分析器乾淨、既有測試全綠、APK 能建」；畫面沒有在裝置上看過，jank 數字也還沒量。下一步是在同一支手機上跑 §8 的 `measure_frames.sh` 與 profile console，比對改前改後。
 
 ### 量測結果（舊版對新版，未達結論）
 
