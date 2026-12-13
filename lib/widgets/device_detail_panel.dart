@@ -14,6 +14,7 @@ import 'package:trabcdefg/screens/device_details_screen.dart';
 import 'package:trabcdefg/screens/history_route_screen.dart';
 import 'package:trabcdefg/screens/monthly_mileage_screen.dart';
 import 'package:trabcdefg/screens/settings/add_device_screen.dart';
+import 'package:trabcdefg/screens/street_view_screen.dart';
 import 'package:trabcdefg/services/feedback.dart';
 import 'package:trabcdefg/src/generated_api/api.dart' as api;
 import 'package:trabcdefg/src/utils/glass_settings.dart';
@@ -380,17 +381,17 @@ class _DeviceDetailPanelState extends State<DeviceDetailPanel> {
   }
 
   Widget _buildHeaderActionIcons(BuildContext context) {
-    // 簡易模式只留重新整理；里程報表、我的最愛、展開動作列屬進階。
+    // 簡易模式只留街景；里程報表、我的最愛、展開動作列屬進階。
     if (isSimpleMode(context)) {
       return Row(
-        children: [_buildCircleIcon(context, CupertinoIcons.refresh, widget.onRefresh, semanticsLabel: 'sharedRefresh'.tr)],
+        children: [_buildCircleIcon(context, Icons.streetview_rounded, _openStreetView, semanticsLabel: 'linkStreetView'.tr)],
       );
     }
     return Row(
       children: [
         _buildCircleIcon(context, Icons.route_rounded, () => _navigateToMileage(context), semanticsLabel: 'monthlyMileageTitle'.tr),
         const SizedBox(width: 8),
-        _buildCircleIcon(context, CupertinoIcons.refresh, widget.onRefresh, semanticsLabel: 'sharedRefresh'.tr),
+        _buildCircleIcon(context, Icons.streetview_rounded, _openStreetView, semanticsLabel: 'linkStreetView'.tr),
         const SizedBox(width: 8),
         Consumer<TraccarProvider>(
           builder: (context, provider, child) {
@@ -457,6 +458,23 @@ class _DeviceDetailPanelState extends State<DeviceDetailPanel> {
 
     if (!context.mounted) return;
     Navigator.of(context, rootNavigator: true).push(MaterialPageRoute(builder: (context) => const HistoryRouteScreen()));
+  }
+
+  /// 用 KartaView 的街景看車輛所在的街道。KartaView 讀取 API 免金鑰（免註冊），
+  /// 影像授權是 CC BY-SA 4.0，畫面底部會標示。
+  Future<void> _openStreetView() async {
+    final lat = widget.position.latitude?.toDouble();
+    final lng = widget.position.longitude?.toDouble();
+
+    // No valid GPS fix yet -> tell the user instead of opening an empty page.
+    if (lat == null || lng == null || (lat == 0.0 && lng == 0.0)) {
+      _showMapMessage('deviceNoGps'.tr);
+      return;
+    }
+
+    await Navigator.of(context, rootNavigator: true).push(
+      MaterialPageRoute(builder: (context) => StreetViewScreen(latitude: lat, longitude: lng, deviceName: widget.device.name)),
+    );
   }
 
   Widget _buildCircleIcon(BuildContext context, IconData icon, VoidCallback onTap, {Color? color, String? semanticsLabel}) {

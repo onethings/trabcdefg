@@ -14,6 +14,24 @@ Currently supports API version 6.16.0.
 - Manage devices, geofences, groups, drivers, notifications, and other tracking data.
 - Share device access and customize the app's appearance and language.
 
+## Street View (KartaView)
+
+The vehicle panel's street view button opens the nearest KartaView photo of the vehicle's position, full screen. The ‹ › arrows then walk the street photo by photo, the way Google's street view does: a 360° photo wraps around under the finger, a flat one pans inside its edges.
+
+KartaView's read API (`api.kartaview.org`) is public and keyless, so nothing has to be registered for the feature to work. If a registered token is ever needed, pass it at build time and keep it out of the repository by construction:
+
+```bash
+flutter run --dart-define=KARTAVIEW_API_KEY=<token>
+```
+
+The token lives in the build command, never in a file, so it cannot leak through a commit. Check the API end to end from a terminal with:
+
+```bash
+dart run scripts/check_kartaview.dart 37.7749 -122.4194
+```
+
+Imagery is © KartaView contributors, CC BY-SA 4.0, and the viewer shows that credit on screen.
+
 ## Offline Geocoder
 
 The bundled offline address database is generated from OpenStreetMap (OSM) PBF data with `scripts/geocoder_generator.py`. The generator creates a SQLite database containing named roads and administrative areas, indexed by geohash. This approach can be adapted for other regions by changing the input data, name language, road filters, geohash precision, and OSM administrative/place mappings to match local data.
