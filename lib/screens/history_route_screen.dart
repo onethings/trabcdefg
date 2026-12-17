@@ -11,8 +11,8 @@ import 'package:flutter/material.dart';
 import 'package:trabcdefg/src/utils/camera_follow.dart';
 import 'package:trabcdefg/src/utils/direction.dart';
 import 'package:trabcdefg/src/utils/playback_pacing.dart';
+import 'package:trabcdefg/src/utils/played_line_sampling.dart';
 import 'package:trabcdefg/src/utils/playback_view.dart';
-import 'package:trabcdefg/src/utils/played_prefix.dart';
 import 'package:trabcdefg/src/utils/publish_budget.dart';
 import 'package:trabcdefg/features/route_overlap/route_overlap.dart';
 import 'package:flutter/scheduler.dart';
@@ -250,9 +250,13 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
   int _lastTickAtMs = 0;
 
   // 已播放軌跡：每次推送整包換掉 GeoJSON，頂點留樣本上限，推送壓到約 10Hz 且同一時間只跑一個
-  final PlayedPrefix _playedPrefix = PlayedPrefix();
   final PublishBudget _playedBudget = PublishBudget(100);
   bool _playedPushInFlight = false;
+  // 上一次真正推出的播放索引與時間：索引沒動就不必重送同一條線
+  int _playedPushedIdx = -1;
+  int _playedPushedAtMs = 0;
+  // 播放索引的發布預算：20 倍速時索引每幀都跳，兩個 Obx 不能每幀重建
+  final PublishBudget _shownIndexBudget = PublishBudget(250);
   // 換軌跡或換 style 時 +1，讓舊軌跡的在飛推送與相機檢查回來時認得自己已經過期
   int _playbackGeneration = 0;
 
@@ -347,7 +351,12 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
   final List<LatLng> _measurePoints = [];
   AreaUnit _areaUnit = AreaUnit.acre;
 
-  Symbol? _playbackSymbol;
+  /// 回放箭頭自己一個 source。它跟著播放跑，每秒要移動 30 次；放在
+  /// annotation source 裡的話每次移動都會把整包 symbol（兩個端點加最多 50 個
+  /// 站點標記）重新序列化再解析一次。單點 source 一次只換一個點。
+  static const String _arrowSourceId = "playback_arrow_source";
+  static const String _arrowLayerId = "playback_arrow_layer";
+  bool _arrowLayerReady = false;
   // 標記位置的推送：每一格都打一次平台通道太貴，30Hz 足夠順
   final PublishBudget _markerBudget = PublishBudget(30);
   // 邊緣判斷每次都要跟可見範圍借一次平台通道，200ms 一次足以在高倍速下接住標記
@@ -729,7 +738,6 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
       if (mounted) {
         _safeSetState(() {
           _positions = playbackPositions;
-          _playedPrefix.clear();
           _playedPushInFlight = false;
           _passCount = null;
           _repeatGeometry = null;
@@ -763,6 +771,8 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
     try {
       await _mapController!.removeLayer(_playedLayerId);
       await _mapController!.removeSource(_playedSourceId);
+      await _mapController!.removeLayer(_arrowLayerId);
+      await _mapController!.removeSource(_arrowSourceId);
       await _mapController!.removeLayer(_routeLayerId);
       await _mapController!.removeSource(_routeSourceId);
     } catch (_) {}
@@ -792,8 +802,8 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
     }
 
     await _cleanMapLayers();
-    // 圖層已清空，重建完成前不要對已移除的 symbol 送位置更新
-    _playbackSymbol = null;
+    // 圖層已清空，重建完成前不要對已移除的圖層送位置更新
+    _arrowLayerReady = false;
 
     // Only the two ends are used, so do not build a LatLng for every point.
     final LatLng startPoint = LatLng(_positions.first.latitude!.toDouble(), _positions.first.longitude!.toDouble());
@@ -825,8 +835,9 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
         lineCap: 'round',
       ),
     );
-    _playedPrefix.clear();
     _playedPushInFlight = false;
+    _playedPushedIdx = -1;
+    _playedPushedAtMs = 0;
     _playbackGeneration++;
     // 新增：如果目前進度不在起點（例如切換顏色模式或地圖圖層），立刻補畫已走過的線段
     if (_playbackPositionRx.value > 0) {
@@ -841,12 +852,25 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
     }
 
     try {
-      // iconSize 依貼圖邊長換算，換多大的圖都維持同樣的畫面尺寸
-      _playbackSymbol = await controller.addSymbol(
-        SymbolOptions(geometry: LatLng(_positions.first.latitude!.toDouble(), _positions.first.longitude!.toDouble()), iconImage: _playbackIconId, iconSize: _playbackIconDisplayPx / _playbackIconPixels, zIndex: 10),
+      // 箭頭自己一個 source 與圖層，播放中的每次移動只換這一個點。
+      await controller.addSource(_arrowSourceId, GeojsonSourceProperties(data: _arrowGeoJson(LatLng(_positions.first.latitude!.toDouble(), _positions.first.longitude!.toDouble()), 0)));
+      await controller.addSymbolLayer(
+        _arrowSourceId,
+        _arrowLayerId,
+        SymbolLayerProperties(
+          // iconSize 依貼圖邊長換算，換多大的圖都維持同樣的畫面尺寸
+          iconImage: _playbackIconId,
+          iconSize: _playbackIconDisplayPx / _playbackIconPixels,
+          iconRotate: ['get', 'bearing'],
+          iconAnchor: 'center',
+          // 箭頭永遠要看得見，碰撞檢查會讓它在重疊時被藏起來
+          iconAllowOverlap: true,
+          iconIgnorePlacement: true,
+        ),
       );
+      _arrowLayerReady = true;
     } catch (e) {
-      _playbackSymbol = null;
+      _arrowLayerReady = false;
       developer.log('Failed to add playback marker: $e', name: 'HistoryRouteScreen');
     }
 
@@ -1640,6 +1664,23 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
     });
   }
 
+  /// 回放箭頭的 GeoJSON：一個點，朝向放在 properties 讓圖層的 iconRotate 讀。
+  static Map<String, dynamic> _arrowGeoJson(LatLng point, double bearing) {
+    return <String, dynamic>{
+      'type': 'FeatureCollection',
+      'features': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'type': 'Feature',
+          'properties': <String, dynamic>{'bearing': bearing},
+          'geometry': <String, dynamic>{
+            'type': 'Point',
+            'coordinates': <double>[point.longitude, point.latitude],
+          },
+        },
+      ],
+    };
+  }
+
   /// 暫停 / 拖曳結束 / 換倍速：立刻校正「目前位置」的路名
   void _refreshAddressNow() {
     if (_positions.isEmpty) return;
@@ -1656,9 +1697,11 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
     if (controller == null || _positions.isEmpty) return;
 
     final now = DateTime.now().millisecondsSinceEpoch;
-    if (_playedPushInFlight || (_isPlaying && !_playedBudget.due(now))) {
-      return;
-    }
+    if (_playedPushInFlight) return;
+    // 同一個索引不必再送一次：1 倍速一秒只走一兩個點，10Hz 的預算會讓同一條線
+    // 被重送十次。索引沒動時最多一秒補一次平滑尾端。
+    if (_isPlaying && idx == _playedPushedIdx && now - _playedPushedAtMs < 1000) return;
+    if (_isPlaying && !_playedBudget.due(now)) return;
 
     // 重複判斷整條軌跡只算一次（_passCount），這裡只查表，不重算，
     // 否則每次推送都要重掃已播放的座標，長軌跡會變成平方級成本。
@@ -1668,9 +1711,6 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
     const String repeatPassColor = '#9C27B0';
 
     final int safeIdx = idx.clamp(0, _positions.length - 1);
-    // 頂點數壓在約 1500 以內；但顏色切換點必須保留，否則抽樣會
-    // 跳過重複路段邊界，造成紫色線段看起來斷斷續續。-ok
-    final int step = max(1, (safeIdx + 1) ~/ 1500);
 
     final List<Map<String, dynamic>> features = <Map<String, dynamic>>[];
     List<List<double>> run = <List<double>>[];
@@ -1715,18 +1755,8 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
       runIsRepeat = repeat;
     }
 
-    final Set<int> sampleIndices = <int>{};
-    for (var i = 0; i <= safeIdx; i += step) {
-      sampleIndices.add(i);
-    }
-    sampleIndices.add(safeIdx);
-    // 強制保留每個重複/非重複顏色轉換的兩側頂點。
-    for (final int boundary in _repeatBoundaryIndices) {
-      if (boundary > safeIdx) break;
-      sampleIndices.add(boundary - 1);
-      sampleIndices.add(boundary);
-    }
-    final List<int> orderedIndices = sampleIndices.toList()..sort();
+    // 頂點上限與顏色轉換點的保留規則在 playedLineIndices 裡，有單元測試。
+    final List<int> orderedIndices = playedLineIndices(lastIndex: safeIdx, colourBoundaries: _repeatBoundaryIndices);
     for (final int i in orderedIndices) {
       final p = _positions[i];
       final double? lng = snapped(i, 0) ?? p.longitude?.toDouble();
@@ -1740,6 +1770,8 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
     if (features.isEmpty) return;
 
     _playedPushInFlight = true;
+    _playedPushedIdx = idx;
+    _playedPushedAtMs = now;
     final geoJson = <String, dynamic>{'type': 'FeatureCollection', 'features': features};
     final int generation = _playbackGeneration;
 
@@ -1809,15 +1841,23 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
     _updatePlaybackUI();
   }
 
+  /// 兩個顯示時間與進度的 `Obx` 讀的那個索引。1 倍速時索引一秒只跳幾個，20 倍速
+  /// 時每幀都跳，那時候兩個面板會每幀重建，各自再做一次 `DateFormat`。播放中壓到
+  /// 4Hz，暫停與拖曳立刻發布，播到終點也是。
   void _publishShownIndex() {
-    final int idx = _playbackPositionRx.value.floor().clamp(0, max(0, _positions.length - 1));
-    if (idx != _shownIndexRx.value) _shownIndexRx.value = idx;
+    final int last = max(0, _positions.length - 1);
+    final int idx = _playbackPositionRx.value.floor().clamp(0, last);
+    if (idx == _shownIndexRx.value) return;
+    if (_isPlaying && idx != last && !_shownIndexBudget.due(DateTime.now().millisecondsSinceEpoch)) {
+      return;
+    }
+    _shownIndexRx.value = idx;
   }
 
   void _updatePlaybackUI() async {
     _publishShownIndex();
 
-    if (_mapController == null || _positions.isEmpty || _playbackSymbol == null) {
+    if (_mapController == null || _positions.isEmpty || !_arrowLayerReady) {
       return;
     }
 
@@ -1851,7 +1891,7 @@ class _HistoryRouteScreenState extends State<HistoryRouteScreen> with TickerProv
     // 播放中每一幀都打一次平台通道太貴，用量由 _markerBudget 顧；暫停與拖曳時立即更新。
     final int nowMs = DateTime.now().millisecondsSinceEpoch;
     if (!_isPlaying || _markerBudget.due(nowMs)) {
-      _mapController!.updateSymbol(_playbackSymbol!, SymbolOptions(geometry: currentLatLng, iconRotate: bearing));
+      _mapController!.setGeoJsonSource(_arrowSourceId, _arrowGeoJson(currentLatLng, bearing));
     }
 
     // 已播放軌跡：只補新增點，並把平台通道更新壓到約 10Hz

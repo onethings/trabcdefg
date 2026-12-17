@@ -553,3 +553,108 @@ scripts/measure_memory.sh after 5 com.example.trabcdefg 600
 **要真的拿到那個位元組數，唯一便宜的路。** 建一個 profile APK（debuggable），逛到快取滿，然後 `adb shell run-as com.example.trabcdefg du -sb files/app_flutter/mapTilesCache.hive`。那個檔案大小就是舊版開箱時會整個解進 RAM 的位元組數。順帶也能驗證 2000 張上限有沒有生效（檔案不該無限長大）。
 
 **下一批的量測要換指標。** 剩下的是重建次數與待機 CPU，那類改動要看 `adb shell dumpsys gfxinfo com.example.trabcdefg framestats` 的 janky frame 比例或 DevTools 的 rebuild 計數，比 PSS 敏感得多，也不受 ±90 MB 噪聲干擾。
+
+---
+
+## 11. 第四批（本輪）：地圖標記的每個封包成本，實測 7.5 倍
+
+**目標重述。** 朋友看過專案後說執行速度還有約 10 倍的空間。這一輪先把「執行速度」變成可量的數字，找到 bottleneck，改掉，再量一次。
+
+### 11.1 怎麼量
+
+- **受控資料源**：`scripts/mock_traccar_server.py`（本輪新增，Python 標準庫）在區網模擬一個 Traccar 伺服器，`--devices 100 --rate 1` 每秒推一個含 100 個位置的封包。真實 fleet 只有 23 台而且大多離線，量不到東西。
+  - 把 app 指向它：`adb shell run-as` 寫 `flutter.traccarServerUrl`（profile APK 是 debuggable），不必登出、不動使用者的 session。也可在建置時用 `--dart-define=TRACCAR_SERVER_URL=http://host:8082` 覆蓋預設值（本輪順手加的）。
+- **指標**：`scripts/measure_cpu.sh`（本輪新增）每 5 秒讀 `/proc/<pid>/stat` 的 utime+stime，換算成「平均用了幾個核心」，並用 `/proc/<pid>/task/*/stat` 的前後差列出各執行緒用掉的核心。比 `dumpsys cpuinfo` 準，也不受它的長視窗影響。
+- **場景**：乾淨啟動 → 停在 100 台車的地圖頁 → 不選取任何裝置（否則還有軌跡線與面板在變，兩次之間差到 2 倍）→ 每輪 40 秒。
+- **裝置**：Redmi 2312DRAABC，Android 15，profile 建置。
+
+### 11.2 找到的 bottleneck
+
+`lib/screens/map_screen.dart` 的 `_updateAllMarkers` 每收一個位置封包，就對每台裝置呼叫 `controller.updateSymbol` 兩次（圖示與車牌）。maplibre_gl 0.28.0 的 `AnnotationManager.set` 走 `setGeoJsonFeature`，而原生的 `setGeoJsonFeature`（`MapLibreMapController.java:1203`）會把**整個** annotation source 重新序列化再 `source.setGeoJson`。地圖上所有 symbol 共用同一個 source，所以 N 台車的封包是 2N 次全量重寫，成本 O(N²)。
+
+實測佐證：地圖上 100 個標記、幾乎不推封包是 0.139 個核心；每秒推一個 100 台的封包（改前）是 3.5 個核心；**只有 1 台車**、每秒一個封包（改後）是 0.488 個核心。成本跟著「封包」走，不是跟著「標記數量」走。
+
+### 11.3 改了什麼
+
+| 項目 | 做了什麼 | 檔案 |
+| --- | --- | --- |
+| 標記搬移 | 二階段的迴圈不再逐一 `await updateSymbol`，改成先把新的 `SymbolOptions` 寫進 symbol 物件，再用一次 bulk 呼叫把整個 source 寫一次（新標記與搬移在同一次寫入完成）；被移除的標記收成一批 `removeSymbols` | `lib/screens/map_screen.dart` |
+| 整頁重建 | `build()` 的 `context.watch<TraccarProvider>()` 改成 `context.read` 加一個只管開機 gate 的 `context.select`。原本每個封包都重建整個地圖頁，包括三個 `platformViewBackdrop` 玻璃表面，等於每個封包叫 Flutter 重新合成一次平台視圖（OPTIMIZEME §5 P1-2 的 Selector 被這個 watch 抵銷掉了） | `lib/screens/map_screen.dart` |
+| 量測工具 | `scripts/measure_cpu.sh`、`scripts/mock_traccar_server.py`；`AppConstants.traccarServerUrl` 可用 `--dart-define=TRACCAR_SERVER_URL` 覆蓋（預設不變） | `lib/constants.dart` |
+
+### 11.4 數字（同一支手機、同一場景、同一個 mock 串流）
+
+| 執行 | 狀態 | CPU（核心） | 樣本數 |
+| --- | --- | --- | --- |
+| `before-nosel-run1` | 改前 | 3.590 | 7 |
+| `before-nosel-run2` | 改前 | 3.514 | 7 |
+| `after-nosel-run1` | 改後 | 0.492 | 7 |
+| `after-nosel-run2` | 改後 | 0.466 | 7 |
+| 幾乎不推封包（100 個標記都在畫面上） | 樓地板 | 0.139 | 8 |
+
+**中位數 3.55 → 0.479 個核心，7.4 倍。** 改前各執行緒分佈：主執行緒 0.83 到 0.88、MapLibre worker 0.79 到 0.84、RenderThread 0.71 到 0.72、Flutter raster 0.34 到 0.37。改後主執行緒 0.09、RenderThread 0.18，最忙的只剩 GL 繪製。
+
+**改前的 jank 也順便量到了**（FrameStats，100 台車每秒一個封包）：janky 100%，raster p50 44 ms、p95 54 ms，`build` 只有 0.3 ms。也就是說 Flutter 的組建沒問題，是平台視圖每收到一次標記更新就被要求重畫，玻璃表面再合成一次。
+
+**jank 百分比在改後沒有可比性**，兩次跑到的場景狀態不同（選取裝置不同、面板開關不同），raster p50 在 3.8 到 25 ms 之間跳。CPU 是跨執行續、跨場景都穩的量，所以我只引用 CPU，jank 當作機制說明。
+
+### 11.5 還沒做、但同一機制還在花錢的地方
+
+後續清單按「每秒重寫幾次 × 每次多大」排：
+
+1. `lib/screens/history_route_screen.dart` 的回放箭頭，`PublishBudget(30)` 到 33 Hz，而 SymbolManager 的 source 內含箭頭、兩個端點與最多 50 個站點標記，等於每秒 33 次全量重寫。修法同 11.3 第一項。
+2. 同檔的已播放軌跡線，10 Hz 推約 1500 個點（每次約 37 KB GeoJSON 重新編碼與解析）。
+3. `lib/screens/map_screen.dart` 的軌跡線，4 Hz、最多 1000 點。
+4. 回放 20 倍速時 `_publishShownIndex` 會每幀發布（1 倍速時約 3 Hz），兩個 `Obx` 又變成每幀重建。
+
+### 11.6 為什麼不用 cluster
+
+cluster 減少的是「畫面上的標記數量」，而 11.2 的量測說成本不在標記數量：100 個標記都在畫面上、幾乎不推封包時是 0.139 個核心，只佔改後總量的三分之一不到，而且那 0.139 有 0.07 是閒置地圖本身就有的。改完之後 cluster 能省的不到 0.07 個核心。它是產品層面的改動（裝置變成聚合圓、選中裝置的車牌會消失、點擊目標變成聚合體），該不該做是另一題；如果 fleet 長到幾百台以上、標記開始互相遮蓋影響讀圖，那時候 cluster 才真的划算，而且要用自己的 GeoJSON source 加 `cluster: true`，annotation symbol 不吃 cluster。
+
+---
+
+## 12. 第五批（本輪）：回放頁的三個同機制熱點，實測 11%
+
+**目標重述。** §11 找到的機制（annotation source 每次更新都整包重寫）在回放頁還有三個呼叫點，這一輪一起清掉，並上裝置量前後。
+
+### 12.1 改了什麼
+
+| 項目 | 做了什麼 | 檔案 |
+| --- | --- | --- |
+| P-1 回放箭頭 | 箭頭從 annotation symbol 搬到自己的 GeoJSON source 加 symbol layer（`_arrowSourceId` / `_arrowLayerId`），朝向由 `iconRotate: ['get','bearing']` 讀。原本一次移動要重寫含兩個端點與最多 50 個站點標記的整包 source，現在只換一個點；`iconAllowOverlap` / `iconIgnorePlacement` 讓它永遠不被碰撞檢查藏起來 | `lib/screens/history_route_screen.dart` |
+| P-2 已播放軌跡線 | 頂點上限 1500 到 300；播放索引沒動就不重送（最多每秒補一次平滑尾端）。抽樣規則抽成純函式 `playedLineIndices`，6 個單元測試 | `lib/src/utils/played_line_sampling.dart`、`test/played_line_sampling_test.dart`、同檔 |
+| P-3 地圖尾跡線 | 推送間隔 250 ms 到 1000 ms | `lib/screens/map_screen.dart` |
+| P-4 回放索引發布 | `_publishShownIndex` 加上 `PublishBudget(250)`：20 倍速時索引每幀都跳，兩個 `Obx` 現在最多每秒重建 4 次，暫停、拖曳與播到終點立刻發布 | `lib/screens/history_route_screen.dart` |
+| 減法 | 刪掉 `lib/src/utils/played_prefix.dart`：它只有 `clear()` 被呼叫，`advanceTo` 從沒用上，而實際的抽樣是寫在 `_pushPlayedGeometry` 裡 | 刪檔 |
+| 量測入口 | `--dart-define=MEASURE_SCREEN=history` 讓啟動直接開回放頁（裝置與時間範圍寫進同一組 prefs）。沒有 define 時不做事 | `lib/screens/splash_screen.dart` |
+
+**為什麼需要量測入口。** 這台 Redmi 的 `adb shell input tap` 與 `input keyevent` 都被 MIUI 擋（`SecurityException: INJECT_EVENTS permission`），走不到回放頁，這也是上一批只量到地圖頁的原因。mock 伺服器同時補了歷史軌跡端點：`GET /api/positions?deviceId=..&from=..&to=..` 回 2000 個點，回放頁才有東西播。
+
+**驗證。** `flutter test` 151 passed（原 145 加新 6），`dart analyze lib test` 0 error 0 warning。
+
+### 12.2 數字（回放頁，1 倍速，2000 點軌跡，每輪重新啟動、載入後 28 秒開始取樣 40 秒）
+
+| 執行 | 狀態 | CPU（核心） |
+| --- | --- | --- |
+| `history-before-b1` | 改前 | 2.010 |
+| `history-before-b2` | 改前 | 2.176 |
+| `history-before-b3` | 改前 | 2.208 |
+| `history-after-c1` | 改後 | 1.914 |
+| `history-after-c2` | 改後 | 1.939 |
+| `history-after-c3` | 改後 | 1.961 |
+
+**中位數 2.176 → 1.939 個核心，約 11%，六次之間沒有重疊。** CSV 在 `build/cpu/`。
+
+### 12.3 這一頁的限速器不是那三個呼叫點
+
+改後的執行緒分佈是 `RenderThread` 0.79、主執行緒 0.48、`1.raster` 0.38。**RenderThread 是最大的一塊**，也就是 MapLibre 每一幀的重畫。箭頭每秒移動 30 次，每次都讓原生地圖重畫一次，加上跟隨鏡頭的 `animateCamera`，這一頁每秒畫的幀數是主要的 CPU 去向。
+
+所以 11% 是對的答案，不是量壞了：P-1 到 P-4 消掉的是「每次更新重寫整包 source」那一層，這一頁本來就沒有地圖頁那麼多的 symbol（箭頭、兩個端點、站點標記），那一層佔的比例自然小。
+
+**下一個槓桿（未做）。** 要再往下就是減少重畫次數：把箭頭的 `PublishBudget(30)` 降到 15，或讓跟隨鏡頭在高速時少發 `animateCamera`。兩者都是體感取捨，要在真機看順不順才決定，不動在這一輪。
+
+### 12.4 P-3 沒有可分離的數字，上限由算術定住
+
+地圖頁尾跡線的改動（250 ms 到 1000 ms）在整頁的 CPU 裡低於量測噪聲：地圖頁選取裝置與否的差別只有 0.02 到 0.03 個核心，而同一建置三次執行的擺幅約 5% 到 8%。
+
+上限可以用 §11 的數字算出來。改前地圖頁標記路徑是每秒 200 次全量重寫、每次 200 個 feature，也就是每秒 4 萬次 feature 序列化，對應 3.35 減 0.44 約 2.9 個核心。尾跡線改前最多每秒 4 次、每次最多 1000 個點，也就是每秒 4000 次，量級是十分之一，換算約 0.03 個核心，也就是改後地圖頁 0.48 個核心的 6% 以下。這個上限本來就埋在 5% 到 8% 的執行間擺幅裡，所以這一項的證據是機制加算術，不是裝置數字，未來要量的話得先讓軌跡長到上千點（5 公尺濾波下要跑 5 公里以上）。

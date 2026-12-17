@@ -775,6 +775,7 @@ class _MapScreenState extends State<MapScreen> {
     final List<maplibre.SymbolOptions> pendingLabels = <maplibre.SymbolOptions>[];
     final List<int> pendingLabelDeviceIds = <int>[];
     final List<Map<String, dynamic>> pendingLabelData = <Map<String, dynamic>>[];
+    final List<(maplibre.Symbol, maplibre.SymbolOptions)> movedSymbols = <(maplibre.Symbol, maplibre.SymbolOptions)>[];
 
     // 第一階段：蒐集所有尚未載入的圖示與車牌貼圖，使用 Future.wait 平行預載
     final Map<String, Future<void>> preloadTasks = <String, Future<void>>{};
@@ -841,7 +842,7 @@ class _MapScreenState extends State<MapScreen> {
         pendingIconDeviceIds.add(deviceId);
         pendingIconData.add(deviceData);
       } else if (iconChanged) {
-        await controller.updateSymbol(iconSymbol, iconOptions);
+        movedSymbols.add((iconSymbol, iconOptions));
       }
 
       final labelSymbol = _labelSymbols[deviceId];
@@ -850,49 +851,69 @@ class _MapScreenState extends State<MapScreen> {
         pendingLabelDeviceIds.add(deviceId);
         pendingLabelData.add(deviceData);
       } else if (labelChanged) {
-        await controller.updateSymbol(labelSymbol, labelOptions);
+        movedSymbols.add((labelSymbol, labelOptions));
       }
 
       _markerRenderStates[deviceId] = _MarkerRenderState(latitude: latLng.latitude, longitude: latLng.longitude, course: course, iconSize: iconSize, iconImage: baseIconKey, labelImage: customLabelId);
     }
 
-    if (pendingIcons.isNotEmpty) {
-      // addSymbols builds its result in the submitted order, so device ids zip by index.
-      final List<maplibre.Symbol> addedIcons = await controller.addSymbols(pendingIcons, pendingIconData);
-      for (int i = 0; i < addedIcons.length && i < pendingIconDeviceIds.length; i++) {
-        _deviceSymbols[pendingIconDeviceIds[i]] = addedIcons[i];
+    // Every new marker and every moved one reaches the map in a single source
+    // write: addSymbols writes the whole annotation source, and it writes the
+    // options set on the existing symbols here. With no new symbol to add, one
+    // flush call does that same single write.
+    for (final (symbol, options) in movedSymbols) {
+      symbol.options = symbol.options.copyWith(options);
+    }
+    if (pendingIcons.isEmpty && pendingLabels.isEmpty) {
+      if (movedSymbols.isNotEmpty) await _flushSymbolSource(controller);
+    } else {
+      // addSymbols builds its result in the submitted order, so device ids zip
+      // by index: the icons come first, then the labels.
+      final List<maplibre.SymbolOptions> pendingOptions = <maplibre.SymbolOptions>[...pendingIcons, ...pendingLabels];
+      final List<Map<String, dynamic>> pendingData = <Map<String, dynamic>>[...pendingIconData, ...pendingLabelData];
+      final List<maplibre.Symbol> added = await controller.addSymbols(pendingOptions, pendingData);
+      for (int i = 0; i < added.length; i++) {
+        if (i < pendingIconDeviceIds.length) {
+          _deviceSymbols[pendingIconDeviceIds[i]] = added[i];
+        } else if (i - pendingIconDeviceIds.length < pendingLabelDeviceIds.length) {
+          _labelSymbols[pendingLabelDeviceIds[i - pendingIconDeviceIds.length]] = added[i];
+        }
       }
     }
 
     if (!mounted || !identical(_mapController, controller) || !_isStyleLoaded) return;
 
-    if (pendingLabels.isNotEmpty) {
-      final List<maplibre.Symbol> addedLabels = await controller.addSymbols(pendingLabels, pendingLabelData);
-      for (int i = 0; i < addedLabels.length && i < pendingLabelDeviceIds.length; i++) {
-        _labelSymbols[pendingLabelDeviceIds[i]] = addedLabels[i];
-      }
-    }
-
     final staleIds = <int>{..._deviceSymbols.keys, ..._labelSymbols.keys}.where((id) => !visibleDeviceIds.contains(id)).toList();
+    final List<maplibre.Symbol> staleSymbols = <maplibre.Symbol>[];
     for (final id in staleIds) {
       final iconSymbol = _deviceSymbols.remove(id);
-      if (iconSymbol != null) {
-        try {
-          await controller.removeSymbol(iconSymbol);
-        } catch (error) {
-          debugPrint('Failed to remove device marker $id: $error');
-        }
-      }
+      if (iconSymbol != null) staleSymbols.add(iconSymbol);
       final labelSymbol = _labelSymbols.remove(id);
-      if (labelSymbol != null) {
-        try {
-          await controller.removeSymbol(labelSymbol);
-        } catch (error) {
-          debugPrint('Failed to remove device label $id: $error');
-        }
-      }
+      if (labelSymbol != null) staleSymbols.add(labelSymbol);
       _markerRenderStates.remove(id);
     }
+    if (staleSymbols.isNotEmpty) {
+      try {
+        await controller.removeSymbols(staleSymbols);
+      } catch (error) {
+        debugPrint('Failed to remove device markers: $error');
+      }
+    }
+  }
+
+  /// Writes the annotation source once, publishing the options already set on
+  /// each symbol.
+  ///
+  /// `controller.updateSymbol` is one platform call per symbol, and on native
+  /// each of those calls re-serializes and re-parses the whole annotation
+  /// source (maplibre_gl `AnnotationManager.set` -> `setGeoJsonFeature` ->
+  /// `source.setGeoJson`), with every symbol of the map living in that one
+  /// source. A device moves its icon and its label, so one position packet cost
+  /// 2N full-source rewrites. Every bulk call on the manager writes the source
+  /// once, which is what this empty add is for: the options are already in
+  /// place, the call only flushes them.
+  Future<void> _flushSymbolSource(maplibre.MapLibreMapController controller) async {
+    await controller.addSymbols(const <maplibre.SymbolOptions>[]);
   }
 
   /// Re-resolves the selected device from the provider so edited fields
@@ -974,7 +995,9 @@ class _MapScreenState extends State<MapScreen> {
 
   void _scheduleTrailPush() {
     if (_trailPushTimer != null) return;
-    _trailPushTimer = Timer(const Duration(milliseconds: 250), () {
+    // 每次推送都是把整條尾跡重新編碼與解析一次（最多 1000 個點）。一秒一次在尾跡
+    // 上看不出差別，只有定位來得比 1Hz 快時才會比這更密。
+    _trailPushTimer = Timer(const Duration(milliseconds: 1000), () {
       _trailPushTimer = null;
       _pushTrailGeometry();
     });
@@ -1419,10 +1442,16 @@ class _MapScreenState extends State<MapScreen> {
   @override
   Widget build(BuildContext context) {
     final MapStyleProvider mapStyleProvider = context.watch<MapStyleProvider>();
-    final TraccarProvider traccarProvider = context.watch<TraccarProvider>();
+    // Only the boot gate and the first camera read data here, and the first
+    // camera is spent once when the map is created. Watching the provider made
+    // every position packet rebuild this whole screen, glass surfaces behind
+    // the platform view included, which is the most expensive thing the map
+    // does per packet (see OPTIMIZEME.md, marker cost).
+    final TraccarProvider traccarProvider = context.read<TraccarProvider>();
+    final bool showBootSpinner = context.select<TraccarProvider, bool>((provider) => provider.isLoading && provider.devices.isEmpty);
     final bool simpleMode = isSimpleMode(context);
 
-    if (traccarProvider.isLoading && traccarProvider.devices.isEmpty) {
+    if (showBootSpinner) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
 
